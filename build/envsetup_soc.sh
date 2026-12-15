@@ -5,6 +5,8 @@ then
     export ENABLE_BOOTLOGO=1 # enable uboot lcd init
 fi
 
+export CMAKE_POLICY_VERSION_MINIMUM=3.5
+
 function _build_default_env()
 {
   # Please keep these default value!!!

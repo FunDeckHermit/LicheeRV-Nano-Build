@@ -248,8 +248,9 @@ APPLY_PATCHES = PATH=$(HOST_DIR)/bin:$$PATH support/scripts/apply-patches.sh $(i
 
 HOST_CPPFLAGS  = -I$(HOST_DIR)/include
 HOST_CFLAGS   ?= -O2
-HOST_CFLAGS   += $(HOST_CPPFLAGS)
-HOST_CXXFLAGS += $(HOST_CFLAGS)
+HOST_CFLAGS   += $(HOST_CPPFLAGS) -std=gnu17 -Wno-error=implicit-function-declaration -Wno-error=incompatible-pointer-types -Wno-error=int-conversion
+HOST_CXXFLAGS ?= -O2
+HOST_CXXFLAGS += $(HOST_CPPFLAGS) -std=gnu++17
 HOST_LDFLAGS  += -L$(HOST_DIR)/lib -Wl,-rpath,$(HOST_DIR)/lib
 
 # host-intltool should be executed with the system perl, so we save
