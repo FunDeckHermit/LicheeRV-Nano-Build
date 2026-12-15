@@ -1,0 +1,37 @@
+#!/bin/sh
+# Configure GPIO P22 (SD1_CMD) and GPIO P23 (SD1_CLK) as I2C3 SCL / SDA for PCF2129 RTC
+# Configure GPIO A14 as GND (always output LOW)
+# Configure GPIO P21 as RTC VDD Power (output HIGH by default)
+
+case "$1" in
+    start|"")
+        echo "Configuring RTC pins (I2C3: P22/P23, GND: A14, VDD: P21)..."
+        # I2C3: P22 (SCL), P23 (SDA)
+        devmem 0x030010E0 32 0x2 2>/dev/null || true
+        devmem 0x030010E4 32 0x2 2>/dev/null || true
+
+        # GPIO A14: GND (always output LOW)
+        devmem 0x03001038 32 0x3 2>/dev/null || true
+        val=$(devmem 0x03020004 32 2>/dev/null || echo 0)
+        val=$((val | (1 << 14)))
+        devmem 0x03020004 32 $(printf "0x%x" $val) 2>/dev/null || true
+        val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
+        val=$((val & ~(1 << 14)))
+        devmem 0x03020000 32 $(printf "0x%x" $val) 2>/dev/null || true
+
+        # GPIO P21: Power VDD (output HIGH)
+        devmem 0x030010DC 32 0x3 2>/dev/null || true
+        val=$(devmem 0x05021004 32 2>/dev/null || echo 0)
+        val=$((val | (1 << 21)))
+        devmem 0x05021004 32 $(printf "0x%x" $val) 2>/dev/null || true
+        val=$(devmem 0x05021000 32 2>/dev/null || echo 0)
+        val=$((val | (1 << 21)))
+        devmem 0x05021000 32 $(printf "0x%x" $val) 2>/dev/null || true
+        ;;
+    stop)
+        ;;
+    *)
+        echo "Usage: $0 {start|stop}"
+        exit 1
+        ;;
+esac

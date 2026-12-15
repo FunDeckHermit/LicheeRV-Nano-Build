@@ -1,60 +1,155 @@
-# LicheeRV-Nano-Build
+# LicheeRV Nano Build - MEL110 Clocksetter
 
-# download source
+Customized Buildroot & Linux SDK for the **Sipeed LicheeRV Nano** (Sophgo SG2002 RISC-V SoC), configured as a production image for programming and testing **NXP PCF2129AT** Real-Time Clock (RTC) modules.
 
+---
+
+## Hardware Pinout & Wiring
+
+The image configures dedicated GPIO pins for communication, power switching, and ground reference with the PCF2129AT RTC:
+
+| Pin Name | Pad Register | Mode / Function | Role | Notes |
+|---|---|---|---|---|
+| **GPIO P22** | `0x030010E0` (`SD1_CMD`) | Function 2 (`IIC3_SCL`) | **I2C3 SCL** | Hardware I2C Clock |
+| **GPIO P23** | `0x030010E4` (`SD1_CLK`) | Function 2 (`IIC3_SDA`) | **I2C3 SDA** | Hardware I2C Data |
+| **GPIO P21** | `0x030010DC` (`SD1_D0`)  | Function 3 (`PWR_GPIO_21`) | **RTC VDD Power** | Switched 3.3V power pin (toggled during verification) |
+| **GPIO A14** | `0x03001038` (`SD0_PWR_EN`) | Function 3 (`XGPIOA_14`) | **RTC GND** | Fixed output LOW (hardware ground reference) |
+
+> **Note:** The user LED originally attached to GPIO A14 is disabled in device tree and U-Boot so that GPIO A14 remains constant LOW as an isolated ground.
+
+---
+
+## Production RTC Tool (`pcf2129-tool`)
+
+The image includes `/usr/local/bin/pcf2129-tool`, a production utility for detecting, writing, power-cycling, and verifying PCF2129AT RTC chips.
+
+### Common Commands
+
+- **Write & Verify RTC Clock (Production Workflow):**
+  ```sh
+  # Write current system time (e.g. from NTP or local clock):
+  pcf2129-tool write
+
+  # Write an explicit UTC timestamp:
+  pcf2129-tool write "2026-12-15 20:30:00"
+  ```
+  **What `write` does automatically:**
+  1. Enforces GPIO A14 as output LOW (GND).
+  2. Powers ON GPIO P21 (RTC VDD).
+  3. Programs the RTC via `/dev/rtc0` (`hwclock -w`).
+  4. Reads back the initial timestamp.
+  5. Toggles GPIO P21 power **OFF** for 250 ms (exceeding the 200 ms minimum requirement) to test battery backup / power loss.
+  6. Powers GPIO P21 back **ON** and re-reads the time to ensure timekeeping was retained.
+
+- **Read RTC Time:**
+  ```sh
+  pcf2129-tool read
+  ```
+
+- **Detect RTC on I2C3:**
+  ```sh
+  pcf2129-tool detect
+  ```
+
+- **Inspect Hardware & Pin Status:**
+  ```sh
+  pcf2129-tool status
+  ```
+
+- **Manual Power Control (GPIO P21):**
+  ```sh
+  pcf2129-tool power on
+  pcf2129-tool power off
+  pcf2129-tool power toggle 250   # Turn off for 250ms then back on
+  pcf2129-tool power status
+  ```
+
+- **Dump RTC Registers (0x00 - 0x1B):**
+  ```sh
+  pcf2129-tool dump
+  ```
+
+---
+
+## System Configuration & Quality-of-Life (QoL) Features
+
+- **Hostname:** `MEL110-clocksetter` (accessible over local network as `MEL110-clocksetter.local` via mDNS/Avahi).
+- **Default Root Shell:** `/bin/bash` with `bash-completion`.
+- **Default Editor:** `nano` pre-configured with line numbers, smooth scrolling, auto-indent, and syntax highlighting (`/etc/nanorc`).
+- **SSH Access:** Development SSH public key pre-installed at `/root/.ssh/authorized_keys` for instant passwordless login.
+- **Interactive Shell:**
+  - Colored prompt displaying `root@MEL110-clocksetter:path#`.
+  - Useful aliases (`ll`, `ls`, `grep`, `df`, `free`).
+  - History search bound to Up and Down arrow keys via `/etc/inputrc`.
+- **Pre-installed Utilities:** `i2c-tools` (`i2cdetect`, `i2cget`, `i2cset`, `i2cdump`), `libgpiod` (`gpiodetect`, `gpioget`, `gpioset`), `curl`, `busybox devmem`, `htop`, `tmux`.
+- **Fast Headless Boot:** Unnecessary vendor test scripts (`S99audtest`, `S99camtest`, etc.) and unneeded display/touch drivers (`S04backlight`, `S04fb`, `S05tp`) are disabled.
+
+---
+
+## Building from Source
+
+### Prerequisites (Singularity / Apptainer)
+
+The build requires the Singularity container image `licheervnano-build.sqfs` with Perl 5.44 and host tools:
+
+```sh
+singularity shell \
+  --bind "$HOME/local:$HOME/local" \
+  --bind /opt/perl-5.44:/opt/perl-5.44 \
+  licheervnano-build.sqfs
 ```
-git clone https://github.com/sipeed/LicheeRV-Nano-Build --depth=1
-cd LicheeRV-Nano-Build
-git clone https://github.com/sophgo/host-tools --depth=1
+
+Inside the container:
+
+```sh
+source ~/local/build-env.sh
 ```
 
-## host environment
+### One-Command Build (`cbuild`)
 
-you can use container:
+A build shortcut function `cbuild` is available:
 
-```
-cd host/ubuntu
-docker build -t licheervnano-build-ubuntu .
-docker run --name licheervnano-build-ubuntu licheervnano-build-ubuntu
-docker export licheervnano-build-ubuntu | sqfstar licheervnano-build-ubuntu.sqfs
-singularity shell -e licheervnano-build-ubuntu.sqfs
+```sh
+cbuild
 ```
 
-# build it
+Or manually:
 
-```
+```sh
 source build/cvisetup.sh
-# C906:
 defconfig sg2002_licheervnano_sd
-# A53:
-# defconfig sg2002_licheea53nano_sd
 build_all
 ```
 
-# build fail
+The bootable SD card image will be generated under:
+`install/soc_sg2002_licheervnano_sd/images/<timestamp>-<commit>.img`
 
-on some system, qt5svg or qt5base will build failed on first build, please retry command:
+---
 
-```
-build_all
-```
+## Flashing to MicroSD Card
 
-# how to modify image after build:
+Write the generated `.img` file directly to your SD card (replace `/dev/sdX` with your card device):
 
-```
-# first partition
-touch wifi.sta
-mcopy -i install/xxx/xxx.img@@1s wifi.sta ::/
-
-# second partition
-./host/mount_ext4.sh install/xxx/xxx.img mountpoint
-cd mountpoint
-touch xxx
+```sh
+sudo dd if=install/soc_sg2002_licheervnano_sd/images/<image_name>.img of=/dev/sdX bs=4M status=progress conv=fsync
 ```
 
-# logo
+Or flash using [BalenaEtcher](https://etcher.balena.io/) or Raspberry Pi Imager.
 
-```
-./host/make_logo.sh input.jpeg logo.jpeg
-mcopy -i install/xxx/xxx.img@@1s logo.jpeg ::/
-```
+---
+
+## Modifying Filesystem Post-Build
+
+- **FAT32 Boot Partition (Partition 1):**
+  ```sh
+  mcopy -i install/soc_sg2002_licheervnano_sd/images/<image>.img@@1s <file> ::/
+  ```
+
+- **Ext4 Rootfs Partition (Partition 2):**
+  ```sh
+  ./host/mount_ext4.sh install/soc_sg2002_licheervnano_sd/images/<image>.img mountpoint
+  cd mountpoint
+  # Make changes
+  cd ..
+  sudo umount mountpoint
+  ```

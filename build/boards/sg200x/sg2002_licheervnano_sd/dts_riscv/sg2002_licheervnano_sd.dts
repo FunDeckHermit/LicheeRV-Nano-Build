@@ -106,6 +106,21 @@
         /delete-property/ sda-pinmux;
         /delete-property/ scl-gpios;
         /delete-property/ sda-gpios;
+
+        pcf2129: rtc@51 {
+                compatible = "nxp,pcf2129";
+                reg = <0x51>;
+                status = "okay";
+        };
+};
+
+&porta {
+        rtc_gnd: rtc-gnd {
+                gpio-hog;
+                gpios = <14 GPIO_ACTIVE_HIGH>;
+                output-low;
+                line-name = "rtc-gnd";
+        };
 };
 
 &i2c4 {
@@ -188,6 +203,10 @@
 / {
         model = "LicheeRv Nano";
 
+        aliases {
+                rtc0 = &pcf2129;
+        };
+
 	spi4: spi4@gpio {
 		compatible = "spi-gpio";
 		sck-gpio = <&porta 22 0>;
@@ -221,14 +240,7 @@
                 };
         };
 
-	leds {
-		compatible = "gpio-leds";
-
-		led-user {
-			gpios = <&porta 14 GPIO_ACTIVE_HIGH>;
-			linux,default-trigger = "activity";
-		};
-	};
+	/* leds node removed: GPIO A14 is RTC GND, always output LOW */
 
 	// buggy pwm driver, not working, please use userspace pwm api
 	/*
@@ -265,7 +277,7 @@
                 pll_reg = <0x300207C>;
                 no-mmc;
                 no-sd;
-                status = "okay";
+                status = "disabled";
                 interrupts = <38 IRQ_TYPE_LEVEL_HIGH>;
                 interrupt-parent = <&plic0>;
         };
