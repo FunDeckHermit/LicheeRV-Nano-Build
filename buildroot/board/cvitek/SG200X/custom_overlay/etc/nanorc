@@ -1,0 +1,7 @@
+set linenumbers
+set autoindent
+set smooth
+set tabsize 4
+set tabstospaces
+set constantshow
+include "/usr/share/nano/*.nanorc"
