@@ -12,9 +12,13 @@ The image configures dedicated GPIO pins for communication, power switching, and
 |---|---|---|---|---|
 | **GPIO P22** | `0x030010E0` (`SD1_CMD`) | Function 2 (`IIC3_SCL`) | **I2C3 SCL** | Hardware I2C Clock |
 | **GPIO P23** | `0x030010E4` (`SD1_CLK`) | Function 2 (`IIC3_SDA`) | **I2C3 SDA** | Hardware I2C Data |
+| **GPIO A15** | GPIO port A, line 15 | GPIO I²C | **Reference RTC SCL** | Software I²C-5 clock |
+| **GPIO A27** | GPIO port A, line 27 | GPIO I²C | **Reference RTC SDA** | Software I²C-5 data |
 | **GPIO P20** | `0x030010D8` (`SD1_D1`)  | Function 3 (`PWR_GPIO_20`) | **RTC VDD Power** | Switched 3.3V power pin (controlled via `gpioset`, toggled during verification) |
 | **GPIO P19** | `0x030010D4` (`SD1_D2`)  | Function 3 (`PWR_GPIO_19`) | **RTC GND** | Fixed output LOW (hardware ground reference, controlled via `gpioset`) |
 | **GPIO A14** | `0x03001038` (`SD0_PWR_EN`) | Function 3 (`XGPIOA_14`) | **User Activity LED** | Default system activity LED |
+
+The fixed RV-3032-C7 reference connects to GPIO A15/A27 on the board's software I²C bus; keep it electrically separate from the PCF2129 on hardware I²C-3. Both RTCs use address `0x51`. Power the reference from a stable, always-on supply rather than the switched PCF2129 VDD on GPIO P20, and use a common ground. The PCF2129 remains `/dev/rtc0` for production flashing, and the RV-3032 is exposed as `/dev/rtc1` (for example, `hwclock -f /dev/rtc1 -r`). Add suitable pull-ups to the I²C voltage rail.
 
 ---
 
@@ -106,6 +110,14 @@ The image includes `/usr/local/bin/pcf2129-tool`, a production utility for detec
 ---
 
 ## Building from Source
+
+### GitHub Release Builds
+
+Pushing a version tag matching `v*` (for example, `v1.2.0`) starts the Linux
+AMD64 build workflow. It builds the LicheeRV Nano image and publishes the
+generated images and firmware binaries as assets on that GitHub Release.
+The same workflow can be run manually from the Actions tab; manual runs upload
+the outputs as a workflow artifact without publishing a release.
 
 ### Prerequisites (Singularity / Apptainer)
 
