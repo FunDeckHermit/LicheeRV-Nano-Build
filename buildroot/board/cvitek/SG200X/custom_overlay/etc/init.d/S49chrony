@@ -1,0 +1,31 @@
+#!/bin/sh
+#
+# Start chrony
+
+[ -r /etc/default/chrony ] && . /etc/default/chrony
+
+case "$1" in
+  start)
+	printf "Starting chrony: "
+	mkdir -p /run/chrony /var/lib/chrony
+	chown chrony:chrony /run/chrony /var/lib/chrony 2>/dev/null || true
+	# Ensure port 123 queries to 10.8.188.100 also reach unprivileged host server on 12300
+	iptables -t nat -C OUTPUT -p udp -d 10.8.188.100 --dport 123 -j DNAT --to-destination 10.8.188.100:12300 2>/dev/null || \
+		iptables -t nat -A OUTPUT -p udp -d 10.8.188.100 --dport 123 -j DNAT --to-destination 10.8.188.100:12300 2>/dev/null || true
+	chronyd $CHRONY_ARGS && echo "OK" || echo "FAIL"
+	;;
+  stop)
+	printf "Stopping chrony: "
+	killall chronyd && echo "OK" || echo "FAIL"
+	;;
+  restart|reload)
+	"$0" stop
+	sleep 1
+	"$0" start
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit $?
