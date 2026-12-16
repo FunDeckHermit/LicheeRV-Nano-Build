@@ -1,7 +1,13 @@
 name: licheervnano-host-linux-amd64-cvi-mmf-sdk-ci
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   mksys:
@@ -16,7 +22,7 @@ jobs:
         with:
           max-size: "20G"
           create-symlink: true
-          key: ${{matrix.os }}-${{ matrix.type }}
+          key: ${{ runner.os }}-licheervnano
 
       - name: Create Timestamp
         run: |
@@ -47,10 +53,10 @@ jobs:
 
 
       - name: Checkout Repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
             path: 'cvi_mmf_sdk'  # TODO: make this name a global variable
-            ref: 'main'
+            ref: ${{ github.ref }}
 
       - name: Download Toolchain
         run: |
@@ -99,10 +105,22 @@ jobs:
               popd
 
       - name: 'Upload Artifact'
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           retention-days: 30
           name: licheervnano-cvi-mmf-sdk-output-${{ env.BUILD_ID }}
+          if-no-files-found: error
           path: |
                   cvi_mmf_sdk/install/soc_sg2002_licheervnano_sd/images/*
                   cvi_mmf_sdk/install/soc_sg2002_licheervnano_sd/*.bin
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: LicheeRV Nano ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            cvi_mmf_sdk/install/soc_sg2002_licheervnano_sd/images/*
+            cvi_mmf_sdk/install/soc_sg2002_licheervnano_sd/*.bin
