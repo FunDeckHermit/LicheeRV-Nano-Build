@@ -1,0 +1,9 @@
+#!/bin/sh
+# Trigger Chrony online poll when DHCP acquires or renews a network lease
+case "$1" in
+    renew|bound)
+        if command -v chronyc >/dev/null 2>&1; then
+            chronyc online >/dev/null 2>&1 || true
+        fi
+        ;;
+esac

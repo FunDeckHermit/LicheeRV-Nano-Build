@@ -86,10 +86,12 @@ The image includes `/usr/local/bin/pcf2129-tool`, a production utility for detec
 - **Hostname:** `MEL110-clocksetter` (accessible over local network as `MEL110-clocksetter.local` via mDNS/Avahi).
 - **Default Timezone:** CET (`Europe/Amsterdam`, UTC+1 / CEST UTC+2).
 - **Time Synchronization (NTP):**
-  - Board runs Chrony 4.9 (`chronyd` / `chronyc`) as default time service, syncing against host IP `10.8.188.100` (`/etc/chrony.conf`).
+  - Board runs Chrony 4.9 (`chronyd` / `chronyc`) as default time service (`/etc/chrony.conf`).
+  - **European & FOSS Time Servers:** Automatically synchronizes with European public and FOSS time servers whenever an Ethernet connection is active (`nl.pool.ntp.org`, `europe.pool.ntp.org`, German PTB Stratum 1 atomic clocks `ptbtime1.ptb.de`/`ptbtime2.ptb.de`, and Swedish Netnod `time.netnod.se`).
+  - **DHCP Online Hook:** When Ethernet obtains an IP address via DHCP (`udhcpc`), Chrony is instantly signaled to poll time servers without delay (`/usr/share/udhcpc/default.script.d/50chrony`).
+  - **Local Host Sync over USB:** Synchronizes against host IP `10.8.188.100` when connected via USB. A lightweight host NTP server is included: `python3 ntp_server.py` (binds to `10.8.188.100` on port 12300 for unprivileged users, or port 123 when run as root).
+  - Outgoing NTP port 123 queries to `10.8.188.100` are transparently routed to port 12300, allowing out-of-the-box synchronization without root on the host.
   - Kernel RTC sync (`rtcsync`) is enabled so the PCF2129 hardware RTC is automatically updated when NTP syncs.
-  - A lightweight host NTP server is included: `python3 ntp_server.py` (binds to `10.8.188.100` on port 12300 for unprivileged users, or port 123 when run as root).
-  - The board transparently routes outgoing NTP port 123 requests to port 12300 on `10.8.188.100`, allowing immediate out-of-the-box synchronization without root on the host.
 - **Default Root Shell:** `/bin/bash` with `bash-completion`.
 - **Default Editor:** `nano` pre-configured with line numbers, smooth scrolling, auto-indent, and syntax highlighting (`/etc/nanorc`).
 - **SSH Access:** Development SSH public key pre-installed at `/root/.ssh/authorized_keys` for instant passwordless login.

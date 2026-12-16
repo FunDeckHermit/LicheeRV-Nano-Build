@@ -4,6 +4,7 @@
 *.ko
 *.d
 !init.d
+!default.script.d
 host-tools/
 host-tools
 *.sqfs
