@@ -90,6 +90,7 @@ The image includes `/usr/local/bin/pcf2129-tool`, a production utility for detec
   - **European & FOSS Time Servers:** Automatically synchronizes with European public and FOSS time servers whenever an Ethernet connection is active (`nl.pool.ntp.org`, `europe.pool.ntp.org`, German PTB Stratum 1 atomic clocks `ptbtime1.ptb.de`/`ptbtime2.ptb.de`, and Swedish Netnod `time.netnod.se`).
   - **DHCP Online Hook:** When Ethernet obtains an IP address via DHCP (`udhcpc`), Chrony is instantly signaled to poll time servers without delay (`/usr/share/udhcpc/default.script.d/50chrony`).
   - **Local Host Sync over USB:** Synchronizes against host IP `10.8.188.100` when connected via USB. A lightweight host NTP server is included: `python3 ntp_server.py` (binds to `10.8.188.100` on port 12300 for unprivileged users, or port 123 when run as root).
+    - Pre-compiled standalone executables for Linux (`ntp_server-linux-x86_64`) and Windows (`ntp_server-windows-x86_64.exe`) are available in the GitHub releases (recompile with `./build_ntp_server.sh`).
   - Outgoing NTP port 123 queries to `10.8.188.100` are transparently routed to port 12300, allowing out-of-the-box synchronization without root on the host.
   - Kernel RTC sync (`rtcsync`) is enabled so the PCF2129 hardware RTC is automatically updated when NTP syncs.
 - **Default Root Shell:** `/bin/bash` with `bash-completion`.

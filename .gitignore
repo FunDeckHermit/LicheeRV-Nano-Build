@@ -5,6 +5,8 @@
 *.d
 !init.d
 !default.script.d
+dist/
+build/
 host-tools/
 host-tools
 *.sqfs
