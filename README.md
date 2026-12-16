@@ -12,10 +12,9 @@ The image configures dedicated GPIO pins for communication, power switching, and
 |---|---|---|---|---|
 | **GPIO P22** | `0x030010E0` (`SD1_CMD`) | Function 2 (`IIC3_SCL`) | **I2C3 SCL** | Hardware I2C Clock |
 | **GPIO P23** | `0x030010E4` (`SD1_CLK`) | Function 2 (`IIC3_SDA`) | **I2C3 SDA** | Hardware I2C Data |
-| **GPIO P21** | `0x030010DC` (`SD1_D0`)  | Function 3 (`PWR_GPIO_21`) | **RTC VDD Power** | Switched 3.3V power pin (toggled during verification) |
-| **GPIO A14** | `0x03001038` (`SD0_PWR_EN`) | Function 3 (`XGPIOA_14`) | **RTC GND** | Fixed output LOW (hardware ground reference) |
-
-> **Note:** The user LED originally attached to GPIO A14 is disabled in device tree and U-Boot so that GPIO A14 remains constant LOW as an isolated ground.
+| **GPIO P20** | `0x030010D8` (`SD1_D1`)  | Function 3 (`PWR_GPIO_20`) | **RTC VDD Power** | Switched 3.3V power pin (controlled via `gpioset`, toggled during verification) |
+| **GPIO P19** | `0x030010D4` (`SD1_D2`)  | Function 3 (`PWR_GPIO_19`) | **RTC GND** | Fixed output LOW (hardware ground reference, controlled via `gpioset`) |
+| **GPIO A14** | `0x03001038` (`SD0_PWR_EN`) | Function 3 (`XGPIOA_14`) | **User Activity LED** | Default system activity LED |
 
 ---
 
@@ -34,46 +33,58 @@ The image includes `/usr/local/bin/pcf2129-tool`, a production utility for detec
   pcf2129-tool write "2026-12-15 20:30:00"
   ```
   **What `write` does automatically:**
-  1. Enforces GPIO A14 as output LOW (GND).
-  2. Powers ON GPIO P21 (RTC VDD).
-  3. Programs the RTC via `/dev/rtc0` (`hwclock -w`).
-  4. Reads back the initial timestamp.
-  5. Toggles GPIO P21 power **OFF** for 250 ms (exceeding the 200 ms minimum requirement) to test battery backup / power loss.
-  6. Powers GPIO P21 back **ON** and re-reads the time to ensure timekeeping was retained.
+  1. Enforces GPIO P19 as output LOW (GND) via `libgpiod` (`gpioset`).
+  2. Powers ON GPIO P20 (RTC VDD) via `libgpiod` (`gpioset`).
+  3. Verifies device presence via `i2c-tools` (`i2cget`).
+  4. Programs the RTC via `/dev/rtc0` (`hwclock -w`) and direct BCD registers via `i2cset`.
+  5. Reads back the initial timestamp via `hwclock -r` and `i2cget`.
+  6. Toggles GPIO P20 power **OFF** for 250 ms (exceeding the 200 ms minimum requirement) to test battery backup / power loss.
+  7. Powers GPIO P20 back **ON** and re-reads the time to ensure timekeeping was retained.
 
 - **Read RTC Time:**
   ```sh
   pcf2129-tool read
   ```
+  Reads both via `hwclock -r` and direct BCD registers using `i2ctransfer`.
 
 - **Detect RTC on I2C3:**
   ```sh
   pcf2129-tool detect
   ```
+  Scans I2C bus 3 using `i2cdetect -y -r 3` and queries register 0x00 via `i2cget`.
 
 - **Inspect Hardware & Pin Status:**
   ```sh
   pcf2129-tool status
   ```
+  Displays `libgpiod` chip detection (`gpiodetect`), pin values (`gpioget`), pinmux registers, I2C bus matrix (`i2cdetect`), and kernel RTC driver status.
 
-- **Manual Power Control (GPIO P21):**
+- **Manual Power Control (GPIO P20):**
   ```sh
-  pcf2129-tool power on
-  pcf2129-tool power off
+  pcf2129-tool power on           # gpioset gpiochip4 20=1
+  pcf2129-tool power off          # gpioset gpiochip4 20=0
   pcf2129-tool power toggle 250   # Turn off for 250ms then back on
-  pcf2129-tool power status
+  pcf2129-tool power status       # gpioget gpiochip4 20 and 19
   ```
 
 - **Dump RTC Registers (0x00 - 0x1B):**
   ```sh
   pcf2129-tool dump
   ```
+  Dumps PCF2129 registers (0x00 - 0x1B) using `i2ctransfer` / `i2cdump`.
+
+- **Sync System Clock from RTC:**
+  ```sh
+  pcf2129-tool sync
+  ```
+  Synchronizes Linux system time from PCF2129 using `hwclock -s`.
 
 ---
 
 ## System Configuration & Quality-of-Life (QoL) Features
 
 - **Hostname:** `MEL110-clocksetter` (accessible over local network as `MEL110-clocksetter.local` via mDNS/Avahi).
+- **Default Timezone:** CET (`Europe/Amsterdam`, UTC+1 / CEST UTC+2).
 - **Default Root Shell:** `/bin/bash` with `bash-completion`.
 - **Default Editor:** `nano` pre-configured with line numbers, smooth scrolling, auto-indent, and syntax highlighting (`/etc/nanorc`).
 - **SSH Access:** Development SSH public key pre-installed at `/root/.ssh/authorized_keys` for instant passwordless login.

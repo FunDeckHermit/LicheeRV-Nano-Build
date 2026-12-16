@@ -29,26 +29,39 @@ void suck_loop(uint64_t loop) {
 }
 
 static inline void user_led_on(void) {
+	uint32_t val;
+
+        val = mmio_read_32(0x03020000);
+        val |= (1 << 14);
+        mmio_write_32(0x03020000, val);
 }
 
 static inline void user_led_off(void) {
+	uint32_t val;
+
+        val = mmio_read_32(0x03020000);
+        val &= ~(1 << 14);
+        mmio_write_32(0x03020000, val);
 }
 
 static inline void user_led_toggle(void) {
+	uint32_t val;
+
+        val = mmio_read_32(0x03020000);
+        val ^= (1 << 14);
+        mmio_write_32(0x03020000, val);
 }
 
 int cvi_board_init(void)
 {
         uint32_t val;
 
-	// GPIO A14: GND (always output LOW)
+	// user led
 	mmio_write_32(0x03001038, 0x3); // GPIOA 14 GPIO_MODE
 	val = mmio_read_32(0x03020004); // GPIOA DIR
         val |= (1 << 14); // output
         mmio_write_32(0x03020004, val);
-        val = mmio_read_32(0x03020000); // GPIOA DATA
-        val &= ~(1 << 14); // output LOW (GND)
-        mmio_write_32(0x03020000, val);
+	user_led_toggle();
 
         // wifi power reset
         mmio_write_32(0x0300104C, 0x3); // GPIOA 26
@@ -67,20 +80,30 @@ int cvi_board_init(void)
         val |= (1 << 26); // set level to high
         mmio_write_32(0x03020000, val);
 
-        // wifi sdio pinmux / RTC I2C3 & Power
+        // wifi sdio pinmux / RTC I2C3, Power & GND
         mmio_write_32(0x030010D0, 0x0); // D3
-        mmio_write_32(0x030010D4, 0x0); // D2
-        mmio_write_32(0x030010D8, 0x0); // D1
-        mmio_write_32(0x030010DC, 0x3); // D0 -> PWR_GPIO_21 (GPIO P21 - RTC Power)
+        mmio_write_32(0x030010D4, 0x3); // D2 -> PWR_GPIO_19 (GPIO P19 - RTC GND)
+        mmio_write_32(0x030010D8, 0x3); // D1 -> PWR_GPIO_20 (GPIO P20 - RTC Power)
+        mmio_write_32(0x030010DC, 0x0); // D0
         mmio_write_32(0x030010E0, 0x2); // CMD -> IIC3_SCL (GPIO P22)
         mmio_write_32(0x030010E4, 0x2); // CLK -> IIC3_SDA (GPIO P23)
+        mmio_write_32(0x050270b0, 0x0); // Reset SD1_CLK selphy (disable PHY LED override)
+        mmio_write_32(0x050270b4, 0x0); // Reset SD1_CMD selphy (disable PHY LED override)
 
-        // GPIO P21: RTC Power (PORTE / PWR_GPIO_21)
+        // GPIO P19: RTC GND (PORTE / PWR_GPIO_19)
         val = mmio_read_32(0x05021004); // PORTE DIR
-        val |= (1 << 21); // output
+        val |= (1 << 19); // output
         mmio_write_32(0x05021004, val);
         val = mmio_read_32(0x05021000); // PORTE DATA
-        val |= (1 << 21); // power ON
+        val &= ~(1 << 19); // output LOW (GND)
+        mmio_write_32(0x05021000, val);
+
+        // GPIO P20: RTC Power (PORTE / PWR_GPIO_20)
+        val = mmio_read_32(0x05021004); // PORTE DIR
+        val |= (1 << 20); // output
+        mmio_write_32(0x05021004, val);
+        val = mmio_read_32(0x05021000); // PORTE DATA
+        val |= (1 << 20); // power ON
         mmio_write_32(0x05021000, val);
 
         // spi2 pinmux

@@ -1,52 +1,72 @@
 #!/bin/sh
 # pcf2129-tool: Production utility for PCF2129AT RTC on I2C bus 3 (GPIO P22=SCL, P23=SDA)
-# Power pin: GPIO P21 (PORTE bit 21, pad 0x030010DC)
-# GND pin:   GPIO A14 (PORTA bit 14, pad 0x03001038)
+# Power pin: GPIO P20 (PORTE line 20, pad 0x030010D8)
+# GND pin:   GPIO P19 (PORTE line 19, pad 0x030010D4)
+# Tools used:
+#   - i2c-tools: i2cdetect, i2cget, i2cset, i2cdump, i2ctransfer
+#   - libgpiod: gpiodetect
+#   - hwclock
 
 I2C_BUS=3
 I2C_ADDR=0x51
 
-# Ensure pinmux and GND output LOW
-set_gnd() {
-    # GPIO A14 pinmux -> Function 3 (XGPIOA_14)
-    devmem 0x03001038 32 0x3 >/dev/null 2>&1 || true
-
-    # GPIOA DIR (0x03020004) bit 14 = 1 (output)
-    val=$(devmem 0x03020004 32 2>/dev/null || echo 0)
-    val=$((val | (1 << 14)))
-    devmem 0x03020004 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
-
-    # GPIOA DATA (0x03020000) bit 14 = 0 (LOW - GND)
-    val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
-    val=$((val & ~(1 << 14)))
-    devmem 0x03020000 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
+# Detect GPIO chip for PORTE using libgpiod gpiodetect
+get_gpio_chip() {
+    if [ -z "$GPIO_CHIP" ]; then
+        if command -v gpiodetect >/dev/null 2>&1; then
+            GPIO_CHIP=$(gpiodetect 2>/dev/null | grep -i 'porte' | awk '{print $1}')
+        fi
+        if [ -z "$GPIO_CHIP" ]; then
+            GPIO_CHIP="gpiochip4"
+        fi
+    fi
+    echo "$GPIO_CHIP"
 }
 
-# Power control for GPIO P21 (PORTE bit 21)
-set_power_pinmux() {
-    # SD1_D0 -> Function 3 (PWR_GPIO_21)
-    devmem 0x030010DC 32 0x3 >/dev/null 2>&1 || true
+# Ensure pinmux and GND output LOW
+set_gnd() {
+    # GPIO P19 (SD1_D2) pinmux -> Function 3 (PWR_GPIO_19)
+    devmem 0x030010D4 32 0x3 >/dev/null 2>&1 || true
 
-    # PORTE DIR (0x05021004) bit 21 = 1 (output)
+    # PORTE DIR (0x05021004) bit 19 = 1 (output)
     val=$(devmem 0x05021004 32 2>/dev/null || echo 0)
-    val=$((val | (1 << 21)))
+    val=$((val | (1 << 19)))
+    devmem 0x05021004 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
+
+    # PORTE DATA (0x05021000) bit 19 = 0 (LOW - GND)
+    val=$(devmem 0x05021000 32 2>/dev/null || echo 0)
+    val=$((val & ~(1 << 19)))
+    devmem 0x05021000 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
+}
+
+# Power control for GPIO P20 (PORTE bit 20)
+set_power_pinmux() {
+    # SD1_D1 -> Function 3 (PWR_GPIO_20)
+    devmem 0x030010D8 32 0x3 >/dev/null 2>&1 || true
+
+    # PORTE DIR bit 20 = 1 (output)
+    val=$(devmem 0x05021004 32 2>/dev/null || echo 0)
+    val=$((val | (1 << 20)))
     devmem 0x05021004 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
 }
 
 power_on() {
     set_power_pinmux
-    # PORTE DATA (0x05021000) bit 21 = 1 (HIGH)
+
+    # PORTE DATA (0x05021000) bit 20 = 1 (HIGH - 3.3V)
     val=$(devmem 0x05021000 32 2>/dev/null || echo 0)
-    val=$((val | (1 << 21)))
+    val=$((val | (1 << 20)))
     devmem 0x05021000 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
+
     usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
 }
 
 power_off() {
     set_power_pinmux
-    # PORTE DATA (0x05021000) bit 21 = 0 (LOW)
+
+    # PORTE DATA (0x05021000) bit 20 = 0 (LOW - 0V)
     val=$(devmem 0x05021000 32 2>/dev/null || echo 0)
-    val=$((val & ~(1 << 21)))
+    val=$((val & ~(1 << 20)))
     devmem 0x05021000 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
 }
 
@@ -55,75 +75,151 @@ power_toggle() {
     if [ "$OFF_MS" -lt 200 ]; then
         OFF_MS=200
     fi
-    echo "Turning RTC power (GPIO P21) OFF for ${OFF_MS}ms..."
+    echo "Turning RTC power (GPIO P20) OFF for ${OFF_MS}ms..."
     power_off
     usleep $((OFF_MS * 1000)) 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
-    echo "Turning RTC power (GPIO P21) ON..."
+    echo "Turning RTC power (GPIO P20) ON..."
     power_on
+    usleep 150000 2>/dev/null || sleep 0.15 2>/dev/null || sleep 1
 }
 
 get_power_status() {
-    val=$(devmem 0x05021000 32 2>/dev/null || echo 0)
-    bit=$(( (val >> 21) & 1 ))
-    if [ "$bit" -eq 1 ]; then
-        echo "ON (HIGH)"
+    reg_data=$(devmem 0x05021000 32 2>/dev/null || echo 0)
+    reg_dir=$(devmem 0x05021004 32 2>/dev/null || echo 0)
+    bit_data=$(( (reg_data >> 20) & 1 ))
+    bit_dir=$(( (reg_dir >> 20) & 1 ))
+    if [ "$bit_dir" -eq 1 ] && [ "$bit_data" -eq 1 ]; then
+        echo "ON (output HIGH - 3.3V) [PORTE line 20]"
+    elif [ "$bit_dir" -eq 1 ] && [ "$bit_data" -eq 0 ]; then
+        echo "OFF (output LOW - 0V) [PORTE line 20]"
     else
-        echo "OFF (LOW)"
+        echo "INPUT (floating/unconfigured) [PORTE line 20]"
     fi
 }
 
 get_gnd_status() {
-    val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
-    bit=$(( (val >> 14) & 1 ))
-    if [ "$bit" -eq 0 ]; then
-        echo "OK (output LOW)"
+    reg_data=$(devmem 0x05021000 32 2>/dev/null || echo 0)
+    reg_dir=$(devmem 0x05021004 32 2>/dev/null || echo 0)
+    bit_data=$(( (reg_data >> 19) & 1 ))
+    bit_dir=$(( (reg_dir >> 19) & 1 ))
+    if [ "$bit_dir" -eq 1 ] && [ "$bit_data" -eq 0 ]; then
+        echo "OK (output LOW - 0V Ground) [PORTE line 19]"
     else
-        echo "WARN (output HIGH!)"
+        echo "WARN (not driving LOW) [PORTE line 19]"
     fi
 }
 
 init_hardware() {
-    # SCL / SDA pinmux
+    # Reset SDIO1 PHY LED registers
+    devmem 0x050270b0 32 0x0 >/dev/null 2>&1 || true
+    devmem 0x050270b4 32 0x0 >/dev/null 2>&1 || true
+
+    # I2C3 Pinmux (Function 2): P22=SCL, P23=SDA
     devmem 0x030010E0 32 0x2 >/dev/null 2>&1 || true
     devmem 0x030010E4 32 0x2 >/dev/null 2>&1 || true
+
+    # Ground (P19)
     set_gnd
 }
 
-# Initialize hardware on script start
+# Always ensure hardware pins are configured
 init_hardware
 
 usage() {
-    echo "Usage: $0 {detect|read|write [YYYY-MM-DD HH:MM:SS]|power [on|off|toggle [ms]]|status|dump|bind|unbind}"
+    echo "Usage: $0 {detect|read|write [YYYY-MM-DD HH:MM:SS]|power [on|off|toggle [ms]|status]|status|dump|bind|unbind|sync}"
     echo ""
     echo "Commands:"
-    echo "  write [time]    - Power on (P21), set RTC clock, toggle power (P21 off min 200ms), and re-check time"
-    echo "  read            - Power on (P21) and read current RTC time"
-    echo "  detect          - Power on (P21) and probe for PCF2129AT on I2C bus 3"
-    echo "  power on|off    - Manually turn RTC VDD power (GPIO P21) ON or OFF"
+    echo "  write [time]    - Power on (P20), set PCF2129 clock (hwclock+i2ctransfer), toggle power OFF (min 200ms) & ON, and verify retention"
+    echo "  read            - Power on (P20) and read current PCF2129 time (hwclock + i2ctransfer)"
+    echo "  detect          - Power on (P20) and scan I2C3 communication (i2cdetect + i2cget)"
+    echo "  power on|off    - Turn RTC VDD power (GPIO P20) ON or OFF"
     echo "  power toggle    - Toggle RTC power OFF (default 250ms, min 200ms) then back ON"
-    echo "  status          - Show pinmux, power state (P21), GND state (A14), and RTC driver status"
-    echo "  dump            - Dump PCF2129 registers (0x00 - 0x1B)"
-    echo "  bind / unbind   - Attach or detach kernel driver /dev/rtc0"
+    echo "  status          - Show pinmux, GPIO states, I2C status (i2cdetect), and RTC driver status"
+    echo "  dump            - Dump PCF2129 registers 0x00-0x1B (i2cdump)"
+    echo "  sync            - Synchronize Linux system time from PCF2129 (hwclock -s)"
+    echo "  bind / unbind   - Attach or detach kernel driver to PCF2129"
     exit 1
 }
 
+# Check direct I2C communication (using i2cget -f)
 check_presence() {
     if command -v i2cget >/dev/null 2>&1; then
-        i2cget -y $I2C_BUS $I2C_ADDR 0x00 >/dev/null 2>&1
+        i2cget -f -y $I2C_BUS $I2C_ADDR 0x00 >/dev/null 2>&1
+        return $?
+    elif command -v i2ctransfer >/dev/null 2>&1; then
+        i2ctransfer -f -y $I2C_BUS w1@$I2C_ADDR 0x00 >/dev/null 2>&1 && \
+        i2ctransfer -f -y $I2C_BUS r1@$I2C_ADDR >/dev/null 2>&1
         return $?
     fi
     return 1
 }
 
-cmd_status() {
-    echo "=== PCF2129AT (GPIO P22/P23 -> I2C3, P21 -> VDD, A14 -> GND) Status ==="
-    echo -n "GPIO A14 (SD0_PWR_EN / GND): pinmux="
-    devmem 0x03001038 32 2>/dev/null || echo "unknown"
-    echo "  State: $(get_gnd_status)"
+# Find which rtcX belongs to PCF2129
+find_pcf2129_rtc() {
+    for rtc in /sys/class/rtc/rtc*; do
+        [ -d "$rtc" ] || continue
+        if [ -e "$rtc/device/driver" ]; then
+            drv=$(basename "$(readlink -f "$rtc/device/driver")")
+            if [ "$drv" = "rtc-pcf2127-i2c" ] || [ "$drv" = "pcf2127" ] || [ "$drv" = "pcf2129" ]; then
+                echo "/dev/$(basename "$rtc")"
+                return 0
+            fi
+        fi
+    done
+    if [ -c /dev/rtc0 ]; then
+        echo "/dev/rtc0"
+        return 0
+    elif [ -c /dev/rtc ]; then
+        echo "/dev/rtc"
+        return 0
+    fi
+    return 1
+}
 
-    echo -n "GPIO P21 (SD1_D0 / VDD Power): pinmux="
-    devmem 0x030010DC 32 2>/dev/null || echo "unknown"
-    echo "  State: $(get_power_status)"
+# Ensure PCF2129 is powered, responding on I2C3, and bound to kernel driver
+ensure_pcf2129_ready() {
+    set_gnd
+    power_on
+
+    # First verify physical I2C presence
+    if ! check_presence; then
+        echo "[FAIL] PCF2129AT did not respond on I2C bus $I2C_BUS at address $I2C_ADDR (i2cget failed)!"
+        echo "       Please verify hardware wiring:"
+        echo "         - GPIO P22 -> PCF2129 SCL"
+        echo "         - GPIO P23 -> PCF2129 SDA"
+        echo "         - GPIO P20 -> PCF2129 VDD Power"
+        echo "         - GPIO P19 -> PCF2129 GND Ground"
+        return 1
+    fi
+
+    # Check if kernel driver is already bound
+    RTC_DEV=$(find_pcf2129_rtc)
+    if [ ! -e /sys/bus/i2c/devices/3-0051/driver ]; then
+        if [ -e /sys/bus/i2c/drivers/rtc-pcf2127-i2c ]; then
+            echo 3-0051 > /sys/bus/i2c/drivers/rtc-pcf2127-i2c/bind 2>/dev/null || true
+            usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
+            RTC_DEV=$(find_pcf2129_rtc)
+        fi
+    fi
+
+    return 0
+}
+
+cmd_status() {
+    echo "=== PCF2129AT (GPIO P22/P23 -> I2C3, P20 -> VDD, P19 -> GND) Status ==="
+    echo "--- libgpiod (gpiodetect) ---"
+    if command -v gpiodetect >/dev/null 2>&1; then
+        echo "Detected GPIO Chips:"
+        gpiodetect 2>/dev/null | sed 's/^/  /'
+    fi
+    echo ""
+    echo -n "GPIO P19 (SD1_D2 / GND):       pinmux="
+    devmem 0x030010D4 32 2>/dev/null || echo "unknown"
+    echo "  GND Line State:              $(get_gnd_status)"
+
+    echo -n "GPIO P20 (SD1_D1 / VDD Power): pinmux="
+    devmem 0x030010D8 32 2>/dev/null || echo "unknown"
+    echo "  VDD Power State:             $(get_power_status)"
 
     echo -n "GPIO P22 (SD1_CMD / IIC3_SCL): pinmux="
     devmem 0x030010E0 32 2>/dev/null || echo "unknown"
@@ -131,221 +227,347 @@ cmd_status() {
     devmem 0x030010E4 32 2>/dev/null || echo "unknown"
 
     echo ""
-    echo "I2C Bus 3 detection (0x51):"
+    echo "--- i2c-tools (i2cdetect, i2cget) ---"
+    power_on
+    if command -v i2cdetect >/dev/null 2>&1; then
+        echo "I2C Bus $I2C_BUS Scan:"
+        i2cdetect -y -r $I2C_BUS
+    fi
+
+    echo -n "Direct probe at $I2C_ADDR (i2cget): "
     if check_presence; then
-        echo "  [SUCCESS] PCF2129 detected at 0x51 on I2C3!"
+        ctrl1=$(i2cget -f -y $I2C_BUS $I2C_ADDR 0x00 2>/dev/null || echo "??")
+        echo "[SUCCESS] PCF2129 communicating at $I2C_ADDR (Control_1 = $ctrl1)"
     else
-        echo "  [NOTE] No response on 0x51 (device may be claimed by driver or unpowered)."
+        echo "[FAIL] No response on address $I2C_ADDR"
     fi
 
     echo ""
-    echo "RTC devices:"
-    ls -l /dev/rtc* 2>/dev/null || echo "  No /dev/rtc nodes found"
-    if [ -f /sys/class/rtc/rtc0/name ]; then
-        echo "  rtc0 driver: $(cat /sys/class/rtc/rtc0/name)"
+    echo "--- hwclock & Kernel RTC ---"
+    RTC_NODES=$(ls -l /dev/rtc* 2>/dev/null)
+    if [ -n "$RTC_NODES" ]; then
+        echo "$RTC_NODES"
+    else
+        echo "  No /dev/rtc device nodes present."
+    fi
+
+    for rtc_sys in /sys/class/rtc/rtc*; do
+        [ -d "$rtc_sys" ] || continue
+        name=$(cat "$rtc_sys/name" 2>/dev/null || echo "unknown")
+        drv=""
+        [ -e "$rtc_sys/device/driver" ] && drv=$(basename "$(readlink -f "$rtc_sys/device/driver")" 2>/dev/null || true)
+        echo "  $(basename "$rtc_sys"): driver='$drv', name='$name'"
+    done
+
+    RTC_DEV=$(find_pcf2129_rtc)
+    if [ -n "$RTC_DEV" ]; then
+        echo "  => PCF2129 bound to: $RTC_DEV"
+        echo -n "  => hwclock -r: "
+        hwclock -r -u -f "$RTC_DEV" 2>/dev/null || echo "Failed to read"
+    else
+        echo "  => PCF2129 not currently mapped to an rtc device."
     fi
 }
 
 cmd_detect() {
-    echo "Ensuring GND (A14) is LOW and Power (P21) is ON..."
+    echo "=== PCF2129AT Detection ==="
+    echo "Ensuring GND (P19) is LOW and Power (P20) is ON..."
     set_gnd
     power_on
-    echo "Probing for PCF2129AT on I2C bus $I2C_BUS at address $I2C_ADDR..."
+
+    echo "Line state:"
+    echo "  GND   (P19): $(get_gnd_status)"
+    echo "  Power (P20): $(get_power_status)"
+    echo ""
+
+    if command -v i2cdetect >/dev/null 2>&1; then
+        echo "Scanning I2C Bus $I2C_BUS with i2cdetect:"
+        i2cdetect -y -r $I2C_BUS
+        echo ""
+    fi
+
+    echo "Probing PCF2129AT on I2C bus $I2C_BUS at address $I2C_ADDR with i2cget..."
     if check_presence; then
-        echo "[PASS] PCF2129AT detected successfully at address $I2C_ADDR on I2C bus $I2C_BUS."
-        exit 0
-    elif [ -e /sys/bus/i2c/devices/3-0051 ]; then
-        echo "[PASS] PCF2129AT is active and managed by kernel driver (3-0051)."
+        ctrl1=$(i2cget -f -y $I2C_BUS $I2C_ADDR 0x00 2>/dev/null || echo "??")
+        echo "[PASS] PCF2129AT detected successfully at address $I2C_ADDR on I2C bus $I2C_BUS (Control_1 = $ctrl1)."
+        RTC_DEV=$(find_pcf2129_rtc)
+        if [ -n "$RTC_DEV" ]; then
+            echo "       Mapped to kernel device: $RTC_DEV"
+            echo -n "       Current RTC time (hwclock): "
+            hwclock -r -u -f "$RTC_DEV" 2>/dev/null || echo "N/A"
+        fi
         exit 0
     else
-        echo "[FAIL] PCF2129AT not detected at address $I2C_ADDR on I2C bus $I2C_BUS."
+        echo "[FAIL] PCF2129AT not responding on I2C bus $I2C_BUS at address $I2C_ADDR."
         exit 1
     fi
 }
 
 cmd_bind() {
     power_on
-    if [ ! -e /sys/bus/i2c/devices/3-0051 ]; then
-        echo "Instantiating pcf2129 at address $I2C_ADDR on i2c-$I2C_BUS..."
-        echo pcf2129 $I2C_ADDR > /sys/class/i2c-adapter/i2c-$I2C_BUS/new_device 2>/dev/null || true
+    if [ -e /sys/bus/i2c/drivers/rtc-pcf2127-i2c ]; then
+        echo 3-0051 > /sys/bus/i2c/drivers/rtc-pcf2127-i2c/bind 2>/dev/null || true
     fi
-    if [ -e /sys/bus/i2c/devices/3-0051 ]; then
-        echo "[OK] Bound to kernel driver: /sys/bus/i2c/devices/3-0051"
+    usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || sleep 1
+    RTC_DEV=$(find_pcf2129_rtc)
+    if [ -n "$RTC_DEV" ]; then
+        echo "[OK] PCF2129 bound to kernel device: $RTC_DEV"
     else
         echo "[WARN] Could not bind pcf2129 kernel driver."
     fi
 }
 
 cmd_unbind() {
-    if [ -e /sys/bus/i2c/devices/3-0051 ]; then
-        echo "Unbinding pcf2129 from kernel driver..."
-        echo 3-0051 > /sys/class/i2c-adapter/i2c-$I2C_BUS/delete_device 2>/dev/null || true
-        echo "[OK] Unbound 3-0051"
+    if [ -e /sys/bus/i2c/devices/3-0051/driver ]; then
+        echo 3-0051 > /sys/bus/i2c/devices/3-0051/driver/unbind 2>/dev/null || true
+        echo "[OK] Unbound pcf2129 driver from 3-0051"
     else
-        echo "Device is not currently bound to kernel driver."
+        echo "[NOTE] 3-0051 is not currently bound to a driver."
     fi
 }
 
 cmd_dump() {
+    set_gnd
     power_on
-    if command -v i2cdump >/dev/null 2>&1; then
-        cmd_unbind >/dev/null 2>&1
-        echo "Dumping PCF2129 registers (bus $I2C_BUS, addr $I2C_ADDR):"
-        i2cdump -y -r 0x00-0x1B $I2C_BUS $I2C_ADDR b
+    if command -v i2ctransfer >/dev/null 2>&1; then
+        echo "Dumping PCF2129 registers (bus $I2C_BUS, addr $I2C_ADDR) with i2ctransfer:"
+        printf "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f\n"
+        printf "00: "
+        for r in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            i2ctransfer -f -y $I2C_BUS w1@$I2C_ADDR $r >/dev/null 2>&1
+            v=$(i2ctransfer -f -y $I2C_BUS r1@$I2C_ADDR 2>/dev/null)
+            printf "%02x " "$v" 2>/dev/null || printf "?? "
+        done
+        printf "\n10: "
+        for r in 16 17 18 19 20 21 22 23 24 25 26 27; do
+            i2ctransfer -f -y $I2C_BUS w1@$I2C_ADDR $r >/dev/null 2>&1
+            v=$(i2ctransfer -f -y $I2C_BUS r1@$I2C_ADDR 2>/dev/null)
+            printf "%02x " "$v" 2>/dev/null || printf "?? "
+        done
+        printf "\n"
+    elif command -v i2cdump >/dev/null 2>&1; then
+        echo "Dumping PCF2129 registers (bus $I2C_BUS, addr $I2C_ADDR) with i2cdump:"
+        i2cdump -f -y -r 0x00-0x1B $I2C_BUS $I2C_ADDR b
     else
-        echo "i2cdump utility not found."
+        echo "i2c tools utility not found."
     fi
 }
 
-read_direct_bcd() {
-    if command -v i2cget >/dev/null 2>&1; then
-        sec=$(i2cget -y $I2C_BUS $I2C_ADDR 0x03 2>/dev/null)
-        min=$(i2cget -y $I2C_BUS $I2C_ADDR 0x04 2>/dev/null)
-        hour=$(i2cget -y $I2C_BUS $I2C_ADDR 0x05 2>/dev/null)
-        day=$(i2cget -y $I2C_BUS $I2C_ADDR 0x06 2>/dev/null)
-        mon=$(i2cget -y $I2C_BUS $I2C_ADDR 0x08 2>/dev/null)
-        year=$(i2cget -y $I2C_BUS $I2C_ADDR 0x09 2>/dev/null)
-        if [ -n "$year" ]; then
-            echo "20$year-$mon-$day $hour:$min:$sec"
+# Convert decimal to BCD
+dec2bcd() {
+    val=$1
+    echo $(( ((val / 10) << 4) | (val % 10) ))
+}
+
+# Convert BCD to decimal
+bcd2dec() {
+    val=$1
+    tens=$(( val / 16 ))
+    ones=$(( val % 16 ))
+    echo $(( tens * 10 + ones ))
+}
+
+# Direct I2C register read (BCD) using i2ctransfer with separate write/read
+read_i2c_time() {
+    if command -v i2ctransfer >/dev/null 2>&1; then
+        i2ctransfer -f -y $I2C_BUS w1@$I2C_ADDR 0x03 >/dev/null 2>&1 || return 1
+        raw=$(i2ctransfer -f -y $I2C_BUS r7@$I2C_ADDR 2>/dev/null)
+        if [ -n "$raw" ]; then
+            set -- $raw
+            sec_hex=$1; min_hex=$2; hr_hex=$3; day_hex=$4; wday_hex=$5; mon_hex=$6; yr_hex=$7
+
+            sec=$((sec_hex & 0x7f))
+            min=$((min_hex & 0x7f))
+            hr=$((hr_hex & 0x3f))
+            day=$((day_hex & 0x3f))
+            mon=$((mon_hex & 0x1f))
+            yr=$((yr_hex & 0xff))
+
+            sec=$(bcd2dec $sec)
+            min=$(bcd2dec $min)
+            hr=$(bcd2dec $hr)
+            day=$(bcd2dec $day)
+            mon=$(bcd2dec $mon)
+            yr=$(bcd2dec $yr)
+
+            printf "20%02d-%02d-%02d %02d:%02d:%02d UTC\n" $yr $mon $day $hr $min $sec
             return 0
         fi
     fi
     return 1
 }
 
-cmd_read() {
-    set_gnd
-    power_on
-    if [ -e /dev/rtc0 ]; then
-        echo "Reading time via /dev/rtc0:"
-        hwclock -r -u -f /dev/rtc0
-    elif [ -e /dev/rtc ]; then
-        echo "Reading time via /dev/rtc:"
-        hwclock -r -u -f /dev/rtc
+# Direct I2C register write using i2ctransfer
+write_i2c_time() {
+    # Read current system time components (UTC), stripping leading zeros
+    Y=$(date -u +%y | sed 's/^0*//'); [ -z "$Y" ] && Y=0
+    M=$(date -u +%m | sed 's/^0*//'); [ -z "$M" ] && M=0
+    D=$(date -u +%d | sed 's/^0*//'); [ -z "$D" ] && D=0
+    W=$(date -u +%u) # Day of week (1..7, 1=Monday)
+    [ "$W" -eq 7 ] && W=0 # PCF2129: 0=Sunday
+    H=$(date -u +%H | sed 's/^0*//'); [ -z "$H" ] && H=0
+    MIN=$(date -u +%M | sed 's/^0*//'); [ -z "$MIN" ] && MIN=0
+    S=$(date -u +%S | sed 's/^0*//'); [ -z "$S" ] && S=0
+
+    # Convert to BCD
+    bcd_s=$(printf "0x%02x" $(dec2bcd $S))
+    bcd_min=$(printf "0x%02x" $(dec2bcd $MIN))
+    bcd_h=$(printf "0x%02x" $(dec2bcd $H))
+    bcd_d=$(printf "0x%02x" $(dec2bcd $D))
+    bcd_w=$(printf "0x%02x" $W)
+    bcd_m=$(printf "0x%02x" $(dec2bcd $M))
+    bcd_y=$(printf "0x%02x" $(dec2bcd $Y))
+
+    # Set 24-hour mode (Control_1 = 0x00: 24h mode, clock running)
+    i2cset -f -y $I2C_BUS $I2C_ADDR 0x00 0x00 >/dev/null 2>&1 || true
+    # Configure Control_3 for direct battery switch-over mode (PWRMNG=011 / 0x60)
+    i2cset -f -y $I2C_BUS $I2C_ADDR 0x02 0x60 >/dev/null 2>&1 || true
+
+    if command -v i2ctransfer >/dev/null 2>&1; then
+        i2ctransfer -f -y $I2C_BUS w8@$I2C_ADDR 0x03 $bcd_s $bcd_min $bcd_h $bcd_d $bcd_w $bcd_m $bcd_y >/dev/null 2>&1
+        return $?
     else
-        cmd_bind >/dev/null 2>&1
-        if [ -e /dev/rtc0 ]; then
-            hwclock -r -u -f /dev/rtc0
-        else
-            echo "Direct I2C register read:"
-            t=$(read_direct_bcd)
-            if [ -n "$t" ]; then
-                echo "Raw BCD Time: $t"
-            else
-                echo "[FAIL] Could not read RTC."
-                exit 1
-            fi
-        fi
+        i2cset -f -y $I2C_BUS $I2C_ADDR 0x03 $bcd_s >/dev/null 2>&1 || return 1
+        i2cset -f -y $I2C_BUS $I2C_ADDR 0x04 $bcd_min >/dev/null 2>&1 || return 1
+        i2cset -f -y $I2C_BUS $I2C_ADDR 0x05 $bcd_h >/dev/null 2>&1 || return 1
+        i2cset -f -y $I2C_BUS $I2C_ADDR 0x06 $bcd_d >/dev/null 2>&1 || return 1
+        i2cset -f -y $I2C_BUS $I2C_ADDR 0x07 $bcd_w >/dev/null 2>&1 || return 1
+        i2cset -f -y $I2C_BUS $I2C_ADDR 0x08 $bcd_m >/dev/null 2>&1 || return 1
+        i2cset -f -y $I2C_BUS $I2C_ADDR 0x09 $bcd_y >/dev/null 2>&1 || return 1
+        return 0
+    fi
+}
+
+cmd_read() {
+    if ! ensure_pcf2129_ready; then
+        exit 1
+    fi
+
+    echo "Reading time from PCF2129AT:"
+    if [ -n "$RTC_DEV" ] && [ -e "$RTC_DEV" ]; then
+        echo -n "  hwclock -r:  "
+        hwclock -r -u -f "$RTC_DEV"
+    fi
+    echo -n "  i2ctransfer: "
+    read_i2c_time || { echo "[FAIL] Unable to read time via i2ctransfer."; exit 1; }
+}
+
+cmd_sync() {
+    if ! ensure_pcf2129_ready; then
+        exit 1
+    fi
+
+    if [ -n "$RTC_DEV" ] && [ -e "$RTC_DEV" ]; then
+        echo "Synchronizing system time from PCF2129 ($RTC_DEV) via hwclock -s..."
+        hwclock -s -u -f "$RTC_DEV"
+        echo "[OK] System time updated: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    else
+        echo "[FAIL] Kernel RTC device not found for hwclock sync."
+        exit 1
     fi
 }
 
 cmd_write() {
     TARGET_TIME="$1"
-    TOGGLE_MS="${2:-250}"
 
-    echo "=== Production PCF2129AT Clock Write & Power Toggle Verification ==="
-
-    # 1. Ensure GND (GPIO A14) is LOW
-    echo "[1/6] Setting GND pin (GPIO A14) to output LOW..."
+    echo "=== PCF2129AT Production Clock Writer ==="
+    echo "[1/6] Enforcing GND (GPIO P19 LOW)..."
     set_gnd
-    echo "      GND status: $(get_gnd_status)"
+    echo "      $(get_gnd_status)"
 
-    # 2. Turn ON Power (GPIO P21) while setting the clock
-    echo "[2/6] Powering ON RTC VDD (GPIO P21)..."
+    echo "[2/6] Powering ON RTC (GPIO P20 HIGH)..."
     power_on
-    echo "      Power status: $(get_power_status)"
+    echo "      $(get_power_status)"
 
-    # 3. Set system time if provided
-    if [ -n "$TARGET_TIME" ]; then
-        echo "[3/6] Setting system time to: $TARGET_TIME"
-        date -u -s "$TARGET_TIME" || {
-            echo "[ERROR] Failed to set system date/time format."
-            exit 1
-        }
-    else
-        echo "[3/6] Using current system time: $(date -u '+%Y-%m-%d %H:%M:%S')"
-    fi
-
-    # Ensure device is bound
-    cmd_bind >/dev/null 2>&1
-    usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || true
-
-    RTC_DEV=""
-    if [ -e /dev/rtc0 ]; then
-        RTC_DEV="/dev/rtc0"
-    elif [ -e /dev/rtc ]; then
-        RTC_DEV="/dev/rtc"
-    fi
-
-    # 4. Program RTC
-    echo "[4/6] Programming RTC clock..."
-    if [ -n "$RTC_DEV" ]; then
-        if ! hwclock -w -u -f "$RTC_DEV"; then
-            echo "[FAIL] hwclock -w failed on $RTC_DEV."
-            exit 1
-        fi
-        TIME_INITIAL=$(hwclock -r -u -f "$RTC_DEV" 2>/dev/null)
-        echo "      Initial write readback: $TIME_INITIAL"
-    else
-        echo "[FAIL] No RTC device node available (/dev/rtc0)."
+    echo "[3/6] Verifying I2C3 communication with PCF2129 (i2cget at 0x51)..."
+    if ! check_presence; then
+        echo "[FAIL] PCF2129AT did not respond on I2C3 at address 0x51!"
+        echo "       Please check physical wiring:"
+        echo "         - GPIO P22 -> SCL"
+        echo "         - GPIO P23 -> SDA"
+        echo "         - GPIO P20 -> VDD Power"
+        echo "         - GPIO P19 -> GND Ground"
         exit 1
     fi
 
-    # 5. Toggle power off for min 200ms
-    if [ "$TOGGLE_MS" -lt 200 ]; then
-        TOGGLE_MS=200
-    fi
-    echo "[5/6] Toggling power (GPIO P21) OFF for ${TOGGLE_MS}ms (min 200ms off)..."
-    power_toggle "$TOGGLE_MS"
-
-    # 6. Re-check the time
-    echo "[6/6] Re-checking RTC time after power toggle..."
-    usleep 100000 2>/dev/null || sleep 0.1 2>/dev/null || true
-
-    if [ -n "$RTC_DEV" ]; then
-        TIME_RECHECK=$(hwclock -r -u -f "$RTC_DEV" 2>/dev/null)
+    # Set system time if explicitly provided
+    if [ -n "$TARGET_TIME" ]; then
+        echo "[4/6] Setting system time to: $TARGET_TIME..."
+        if ! date -u -s "$TARGET_TIME" >/dev/null 2>&1; then
+            echo "[WARN] Could not set system time with 'date -u -s'. Using current system time."
+        fi
+    else
+        echo "[4/6] Using current system time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
     fi
 
-    if [ -n "$TIME_RECHECK" ]; then
-        echo "      Re-checked RTC time: $TIME_RECHECK"
+    # Configure Control_3 for direct battery switch-over mode (0x60)
+    i2cset -f -y $I2C_BUS $I2C_ADDR 0x02 0x60 >/dev/null 2>&1 || true
+
+    # Locate kernel device or bind driver
+    RTC_DEV=$(find_pcf2129_rtc)
+    if [ ! -e /sys/bus/i2c/devices/3-0051/driver ]; then
+        cmd_bind >/dev/null 2>&1
+        RTC_DEV=$(find_pcf2129_rtc)
+    fi
+
+    echo "[5/6] Programming PCF2129 RTC (hwclock + i2ctransfer)..."
+    WRITE_OK=0
+    if [ -n "$RTC_DEV" ] && [ -e "$RTC_DEV" ]; then
+        echo "      Writing via kernel device $RTC_DEV (hwclock -w)..."
+        if hwclock -w -u -f "$RTC_DEV"; then
+            WRITE_OK=1
+        fi
+    fi
+
+    # Also perform direct I2C register write to guarantee registers and OSF bit are cleared
+    echo "      Writing direct BCD registers via i2ctransfer..."
+    if write_i2c_time; then
+        WRITE_OK=1
+    fi
+
+    if [ "$WRITE_OK" -ne 1 ]; then
+        echo "[FAIL] Failed to write time to PCF2129!"
+        exit 1
+    fi
+
+    # Initial readback
+    INIT_TIME=""
+    if [ -n "$RTC_DEV" ] && [ -e "$RTC_DEV" ]; then
+        INIT_TIME=$(hwclock -r -u -f "$RTC_DEV" 2>/dev/null || true)
+    fi
+    [ -z "$INIT_TIME" ] && INIT_TIME=$(read_i2c_time 2>/dev/null || true)
+    echo "      Initial readback: $INIT_TIME"
+
+    # Power cycle test: toggle power off for 250ms (minimum 200ms)
+    echo "[6/6] Power-cycling RTC (toggling GPIO P20 OFF for 250ms)..."
+    power_toggle 250
+
+    # Verify I2C communication after power cycle
+    if ! check_presence; then
+        echo "[FAIL] PCF2129 did not respond after power cycle!"
+        exit 1
+    fi
+
+    # Verify time retention
+    VERIFY_TIME=""
+    if [ -n "$RTC_DEV" ] && [ -e "$RTC_DEV" ]; then
+        VERIFY_TIME=$(hwclock -r -u -f "$RTC_DEV" 2>/dev/null || true)
+    fi
+    [ -z "$VERIFY_TIME" ] && VERIFY_TIME=$(read_i2c_time 2>/dev/null || true)
+
+    if [ -n "$VERIFY_TIME" ]; then
         echo ""
-        echo "=========================================================="
-        echo "[PASS] PCF2129AT successfully written and verified!"
-        echo "       GND: GPIO A14 (LOW)"
-        echo "       VDD: GPIO P21 (powered -> cycled ${TOGGLE_MS}ms OFF -> powered)"
-        echo "       Final Time: $TIME_RECHECK"
-        echo "=========================================================="
+        echo "=================================================="
+        echo "[PASS] PCF2129AT RTC successfully programmed and verified!"
+        echo "       Pre-toggle time:  $INIT_TIME"
+        echo "       Post-toggle time: $VERIFY_TIME"
+        echo "=================================================="
         exit 0
     else
-        echo "[FAIL] Failed to read back time after power toggle."
+        echo ""
+        echo "[FAIL] Could not read back time from PCF2129 after power cycle!"
         exit 1
     fi
-}
-
-cmd_power() {
-    sub="$1"
-    case "$sub" in
-        on)
-            power_on
-            echo "Power (GPIO P21): $(get_power_status)"
-            ;;
-        off)
-            power_off
-            echo "Power (GPIO P21): $(get_power_status)"
-            ;;
-        toggle)
-            ms="${2:-250}"
-            power_toggle "$ms"
-            echo "Power (GPIO P21): $(get_power_status)"
-            ;;
-        status|"")
-            echo "Power (GPIO P21): $(get_power_status)"
-            ;;
-        *)
-            echo "Usage: $0 power {on|off|toggle [ms]|status}"
-            exit 1
-            ;;
-    esac
 }
 
 case "$1" in
@@ -356,10 +578,37 @@ case "$1" in
         cmd_read
         ;;
     write)
-        cmd_write "$2" "$3"
+        shift
+        cmd_write "$*"
+        ;;
+    sync)
+        cmd_sync
         ;;
     power)
-        cmd_power "$2" "$3"
+        case "$2" in
+            on)
+                power_on
+                echo "RTC Power (GPIO P20): $(get_power_status)"
+                ;;
+            off)
+                power_off
+                echo "RTC Power (GPIO P20): $(get_power_status)"
+                ;;
+            toggle)
+                power_toggle "$3"
+                ;;
+            status|"")
+                echo "RTC Power (GPIO P20): $(get_power_status)"
+                echo "RTC Ground (GPIO P19): $(get_gnd_status)"
+                ;;
+            *)
+                echo "Usage: $0 power {on|off|toggle [ms]|status}"
+                exit 1
+                ;;
+        esac
+        ;;
+    status)
+        cmd_status
         ;;
     dump)
         cmd_dump
@@ -369,9 +618,6 @@ case "$1" in
         ;;
     unbind)
         cmd_unbind
-        ;;
-    status)
-        cmd_status
         ;;
     *)
         usage

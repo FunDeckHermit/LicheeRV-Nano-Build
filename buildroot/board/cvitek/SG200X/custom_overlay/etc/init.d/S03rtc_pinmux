@@ -1,32 +1,41 @@
 #!/bin/sh
 # Configure GPIO P22 (SD1_CMD) and GPIO P23 (SD1_CLK) as I2C3 SCL / SDA for PCF2129 RTC
-# Configure GPIO A14 as GND (always output LOW)
-# Configure GPIO P21 as RTC VDD Power (output HIGH by default)
+# Configure GPIO P19 as GND (always output LOW)
+# Configure GPIO P20 as RTC VDD Power (output HIGH by default)
 
 case "$1" in
     start|"")
-        echo "Configuring RTC pins (I2C3: P22/P23, GND: A14, VDD: P21)..."
+        echo "Configuring RTC pins (I2C3: P22/P23, GND: P19, VDD: P20)..."
+        # Reset SDIO1 PHY LED registers
+        devmem 0x050270b0 32 0x0 2>/dev/null || true
+        devmem 0x050270b4 32 0x0 2>/dev/null || true
+
         # I2C3: P22 (SCL), P23 (SDA)
         devmem 0x030010E0 32 0x2 2>/dev/null || true
         devmem 0x030010E4 32 0x2 2>/dev/null || true
 
-        # GPIO A14: GND (always output LOW)
-        devmem 0x03001038 32 0x3 2>/dev/null || true
-        val=$(devmem 0x03020004 32 2>/dev/null || echo 0)
-        val=$((val | (1 << 14)))
-        devmem 0x03020004 32 $(printf "0x%x" $val) 2>/dev/null || true
-        val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
-        val=$((val & ~(1 << 14)))
-        devmem 0x03020000 32 $(printf "0x%x" $val) 2>/dev/null || true
-
-        # GPIO P21: Power VDD (output HIGH)
-        devmem 0x030010DC 32 0x3 2>/dev/null || true
+        # GPIO P19: GND (always output LOW)
+        devmem 0x030010D4 32 0x3 2>/dev/null || true
         val=$(devmem 0x05021004 32 2>/dev/null || echo 0)
-        val=$((val | (1 << 21)))
+        val=$((val | (1 << 19)))
         devmem 0x05021004 32 $(printf "0x%x" $val) 2>/dev/null || true
         val=$(devmem 0x05021000 32 2>/dev/null || echo 0)
-        val=$((val | (1 << 21)))
+        val=$((val & ~(1 << 19)))
         devmem 0x05021000 32 $(printf "0x%x" $val) 2>/dev/null || true
+
+        # GPIO P20: Power VDD (output HIGH)
+        devmem 0x030010D8 32 0x3 2>/dev/null || true
+        val=$(devmem 0x05021004 32 2>/dev/null || echo 0)
+        val=$((val | (1 << 20)))
+        devmem 0x05021004 32 $(printf "0x%x" $val) 2>/dev/null || true
+        val=$(devmem 0x05021000 32 2>/dev/null || echo 0)
+        val=$((val | (1 << 20)))
+        devmem 0x05021000 32 $(printf "0x%x" $val) 2>/dev/null || true
+
+        # Bind kernel driver if not already bound
+        if [ -e /sys/bus/i2c/drivers/rtc-pcf2127-i2c ] && [ ! -e /sys/bus/i2c/devices/3-0051/driver ]; then
+            echo 3-0051 > /sys/bus/i2c/drivers/rtc-pcf2127-i2c/bind 2>/dev/null || true
+        fi
         ;;
     stop)
         ;;
