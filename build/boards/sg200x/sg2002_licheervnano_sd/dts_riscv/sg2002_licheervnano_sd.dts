@@ -200,6 +200,8 @@
 
         aliases {
                 rtc0 = &pcf2129;
+                rtc1 = &rv3032;
+                i2c5 = &i2c5;
         };
 
 	spi4: spi4@gpio {
@@ -219,10 +221,18 @@
 
 	i2c5: i2c5@gpio {
 		compatible = "i2c-gpio";
-                scl-gpios = <&porta 15 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-                sda-gpios = <&porta 27 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
-                i2c-gpio,delay-us = <5>;
-                status = "okay";
+		scl-gpios = <&porta 17 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		sda-gpios = <&porta 16 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>; /* 100 kHz */
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		rv3032: rtc@51 {
+			compatible = "microcrystal,rv3032";
+			reg = <0x51>;
+			status = "okay";
+		};
 	};
 
         gpio-keys {

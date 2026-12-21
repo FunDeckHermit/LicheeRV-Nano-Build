@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""
+rtc-pipe: Pipe date & time between Real-Time Clocks (RTCs) on LicheeRV Nano
+Supported RTCs:
+  - rtc0 / pcf2129 : NXP PCF2129AT on I2C bus 3
+  - rtc1 / rv3032  : Micro Crystal RV-3032-C7 on Soft I2C bus 5
+Can also read time from standard input (stdin) or pipeline.
+"""
+
+import sys
+import os
+import fcntl
+import struct
+import time
+import datetime
+import argparse
+import re
+import select
+
+RTC_RD_TIME = 0x80247009
+RTC_SET_TIME = 0x4024700a
+RTC_TIME_FMT = "9i"  # tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst
+
+RTC_ALIASES = {
+    "rtc0": "/dev/rtc0",
+    "0": "/dev/rtc0",
+    "/dev/rtc0": "/dev/rtc0",
+    "pcf2129": "/dev/rtc0",
+    "pcf": "/dev/rtc0",
+    "rtc1": "/dev/rtc1",
+    "1": "/dev/rtc1",
+    "/dev/rtc1": "/dev/rtc1",
+    "rv3032": "/dev/rtc1",
+    "rv": "/dev/rtc1",
+}
+
+RTC_DESCRIPTIONS = {
+    "/dev/rtc0": "PCF2129AT (I2C bus 3)",
+    "/dev/rtc1": "RV-3032-C7 (Soft I2C bus 5)",
+}
+
+def resolve_rtc(name):
+    if not name:
+        return None
+    name_clean = name.strip().lower()
+    if name_clean in RTC_ALIASES:
+        return RTC_ALIASES[name_clean]
+    if os.path.exists(name):
+        return name
+    return name
+
+def read_rtc_time(device_path):
+    if not os.path.exists(device_path):
+        raise FileNotFoundError(f"RTC device node not found: {device_path}")
+    with open(device_path, "rb") as f:
+        data = fcntl.ioctl(f, RTC_RD_TIME, struct.pack(RTC_TIME_FMT, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        sec, minute, hour, mday, mon, year, wday, yday, isdst = struct.unpack(RTC_TIME_FMT, data)
+        # year is years since 1900, mon is 0-11
+        return datetime.datetime(year + 1900, mon + 1, mday, hour, minute, sec, tzinfo=datetime.timezone.utc)
+
+def write_rtc_time(device_path, dt):
+    if not os.path.exists(device_path):
+        raise FileNotFoundError(f"RTC device node not found: {device_path}")
+    dt_utc = dt.astimezone(datetime.timezone.utc) if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+    # struct tm: tm_wday: Sunday=0, Monday=1, ...
+    wday = (dt_utc.weekday() + 1) % 7
+    data = struct.pack(
+        RTC_TIME_FMT,
+        dt_utc.second,
+        dt_utc.minute,
+        dt_utc.hour,
+        dt_utc.day,
+        dt_utc.month - 1,
+        dt_utc.year - 1900,
+        wday,
+        0,
+        0,
+    )
+    with open(device_path, "wb") as f:
+        fcntl.ioctl(f, RTC_SET_TIME, data)
+
+def parse_time_string(s):
+    s = s.strip()
+    # Check if unix timestamp
+    if re.match(r"^\d{9,11}(\.\d+)?$", s):
+        ts = float(s)
+        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc)
+
+    # Try common date/time patterns
+    formats = [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S %Z",
+        "%Y-%m-%d %H:%M",
+        "%a %b %d %H:%M:%S %Y",
+        "%a %b %d %H:%M:%S %Z %Y",
+        "%b %d %H:%M:%S %Y",
+        "%b %d %H:%M:%S %Z %Y",
+    ]
+    # Strip fractional seconds or trailing timezone offset if simple
+    s_clean = re.sub(r"\s+\d+(\.\d+)?\s+seconds", "", s)
+    s_clean = re.sub(r"\.\d+", "", s_clean)
+    s_clean = re.sub(r"\s+", " ", s_clean).strip()
+
+    for fmt in formats:
+        try:
+            dt = datetime.datetime.strptime(s_clean, fmt)
+            return dt.replace(tzinfo=datetime.timezone.utc)
+        except ValueError:
+            pass
+
+    # Try dateutil if available or ISO format
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone(datetime.timezone.utc) if dt.tzinfo else dt.replace(tzinfo=datetime.timezone.utc)
+    except Exception:
+        pass
+
+    raise ValueError(f"Unable to parse date/time string: '{s}'")
+
+def format_duration(seconds):
+    abs_sec = abs(int(seconds))
+    days, rem = divmod(abs_sec, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts = []
+    if days > 0:
+        parts.append(f"{days}d")
+    if hours > 0 or days > 0:
+        parts.append(f"{hours}h")
+    if minutes > 0 or hours > 0 or days > 0:
+        parts.append(f"{minutes:02d}m" if parts else f"{minutes}m")
+    parts.append(f"{secs:02d}s" if parts else f"{secs}s")
+    return " ".join(parts)
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Pipe date & time from one RTC to another (or from stdin), printing all changes.",
+        epilog="Examples:\n"
+               "  rtc-pipe rtc0 rtc1           # Sync rtc0 (PCF2129) -> rtc1 (RV-3032)\n"
+               "  rtc-pipe rtc1 rtc0           # Sync rtc1 (RV-3032) -> rtc0 (PCF2129)\n"
+               "  rtc-pipe                     # Default: rtc0 -> rtc1\n"
+               "  date -u | rtc-pipe - rtc1    # Pipe current UTC date to rtc1\n"
+               "  rtc-pipe --dry-run           # Compare clocks without writing\n",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("source", nargs="?", default=None,
+                        help="Source RTC (rtc0, rtc1, pcf2129, rv3032) or '-' for stdin (default: rtc0)")
+    parser.add_argument("destination", nargs="?", default=None,
+                        help="Destination RTC (rtc0, rtc1, pcf2129, rv3032) (default: rtc1 if src=rtc0)")
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                        help="Check and print changes without modifying destination RTC")
+    parser.add_argument("-s", "--sys", action="store_true",
+                        help="Also set Linux system clock to the synchronized time")
+    parser.add_argument("-q", "--quiet", action="store_true",
+                        help="Minimal output (prints only the change summary)")
+
+    args = parser.parse_args()
+
+    source_arg = args.source
+    dest_arg = args.destination
+
+    # Check if stdin has data ready or if '-' is explicitly specified
+    stdin_has_data = False
+    if not sys.stdin.isatty():
+        try:
+            stdin_has_data = bool(select.select([sys.stdin], [], [], 0.0)[0])
+        except Exception:
+            stdin_has_data = False
+
+    if source_arg == "-" or (stdin_has_data and source_arg is None):
+        source_is_stdin = True
+        dest_device = resolve_rtc(dest_arg) or "/dev/rtc1"
+        source_name = "standard input (stdin)"
+    else:
+        source_is_stdin = False
+        if source_arg is None:
+            source_device = "/dev/rtc0"
+            dest_device = "/dev/rtc1"
+        else:
+            source_device = resolve_rtc(source_arg)
+            if dest_arg is None:
+                # Infer other RTC
+                dest_device = "/dev/rtc1" if source_device == "/dev/rtc0" else "/dev/rtc0"
+            else:
+                dest_device = resolve_rtc(dest_arg)
+        source_name = f"{source_device} ({RTC_DESCRIPTIONS.get(source_device, 'Hardware RTC')})"
+
+    dest_name = f"{dest_device} ({RTC_DESCRIPTIONS.get(dest_device, 'Hardware RTC')})"
+
+    if not source_is_stdin and source_device == dest_device:
+        print(f"Error: Source and destination are the same device ({source_device}).", file=sys.stderr)
+        sys.exit(1)
+
+    if not args.quiet:
+        print("=== Piping RTC Date & Time ===")
+        print(f"Source:      {source_name}")
+        print(f"Destination: {dest_name}")
+        if args.dry_run:
+            print("Mode:        DRY RUN (no hardware changes will be written)")
+        print("")
+
+    # Step 1: Read source time
+    if source_is_stdin:
+        raw_input = sys.stdin.read().strip()
+        if not raw_input:
+            print("Error: Received empty input from stdin.", file=sys.stderr)
+            sys.exit(1)
+        try:
+            source_time = parse_time_string(raw_input)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+    else:
+        try:
+            source_time = read_rtc_time(source_device)
+        except Exception as e:
+            print(f"Error reading source RTC ({source_device}): {e}", file=sys.stderr)
+            sys.exit(1)
+
+    source_ts = int(source_time.timestamp())
+    source_str = source_time.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if not args.quiet:
+        print(f"[1/3] Source Time:")
+        print(f"  Timestamp:     {source_str} (Epoch: {source_ts})")
+        print("")
+
+    # Step 2: Read destination time BEFORE
+    try:
+        dest_before = read_rtc_time(dest_device)
+        dest_before_ts = int(dest_before.timestamp())
+        dest_before_str = dest_before.strftime("%Y-%m-%d %H:%M:%S UTC")
+    except Exception as e:
+        print(f"Error reading destination RTC ({dest_device}): {e}", file=sys.stderr)
+        sys.exit(1)
+
+    delta_sec = dest_before_ts - source_ts
+    diff_duration = format_duration(delta_sec)
+
+    if delta_sec == 0:
+        diff_str = "0 seconds (clocks are already in exact sync)"
+        change_desc = "No adjustment needed"
+    elif delta_sec > 0:
+        diff_str = f"+{delta_sec} seconds (destination was {diff_duration} ahead)"
+        change_desc = f"Adjusted backwards by {delta_sec}s (-{diff_duration})"
+    else:
+        diff_str = f"{delta_sec} seconds (destination was {diff_duration} behind)"
+        change_desc = f"Adjusted forwards by {abs(delta_sec)}s (+{diff_duration})"
+
+    if not args.quiet:
+        print(f"[2/3] Destination Before Sync:")
+        print(f"  Timestamp:     {dest_before_str} (Epoch: {dest_before_ts})")
+        print(f"  Offset:        {diff_str}")
+        print("")
+
+    # Step 3: Write to destination RTC (unless dry-run)
+    if args.dry_run:
+        if not args.quiet:
+            print("[3/3] Dry Run: Skipping write to destination.")
+            print("")
+            print("=== Dry Run Comparison Summary ===")
+            print(f"Source time:         {source_str}")
+            print(f"Destination time:    {dest_before_str}")
+            print(f"Projected change:    {change_desc}")
+        else:
+            print(f"DRY-RUN: {source_device} -> {dest_device} | change: {change_desc}")
+        sys.exit(0)
+
+    try:
+        write_rtc_time(dest_device, source_time)
+    except Exception as e:
+        print(f"Error writing to destination RTC ({dest_device}): {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # Read back destination time AFTER
+    try:
+        dest_after = read_rtc_time(dest_device)
+        dest_after_ts = int(dest_after.timestamp())
+        dest_after_str = dest_after.strftime("%Y-%m-%d %H:%M:%S UTC")
+    except Exception as e:
+        print(f"Error reading back destination RTC ({dest_device}): {e}", file=sys.stderr)
+        sys.exit(1)
+
+    # Optionally set system time
+    if args.sys:
+        try:
+            # Set system time using date command
+            os.system(f"date -u -s '{source_str}' >/dev/null 2>&1")
+            sys_note = " (System clock also updated)"
+        except Exception:
+            sys_note = ""
+    else:
+        sys_note = ""
+
+    if not args.quiet:
+        print(f"[3/3] Destination After Sync:")
+        print(f"  Timestamp:     {dest_after_str} (Epoch: {dest_after_ts})")
+        print("")
+        print("=== Synchronization Complete ===")
+        print(f"Target RTC:      {dest_name}")
+        print(f"Time Changed:    {dest_before_str}  ->  {dest_after_str}")
+        print(f"Change Applied:  {change_desc}{sys_note}")
+    else:
+        print(f"SYNCED: {dest_before_str} -> {dest_after_str} ({change_desc})")
+
+if __name__ == "__main__":
+    main()

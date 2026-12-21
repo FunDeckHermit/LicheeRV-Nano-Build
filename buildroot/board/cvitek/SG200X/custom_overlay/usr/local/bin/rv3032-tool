@@ -1,0 +1,454 @@
+#!/bin/sh
+# rv3032-tool: Production utility for Micro Crystal RV-3032-C7 RTC on Soft I2C bus 5
+#   - SCL pin:   GPIO A17 (Pin 1, J1, pad 0x03001044, UART0_RX -> XGPIOA_17)
+#   - SDA pin:   GPIO A16 (Pin 2, J2, pad 0x03001040, UART0_TX -> XGPIOA_16)
+#   - GND pin:   System Ground (Pin 3, J3, dedicated hardware GND)
+#   - VDD Power: GPIO A15 (Pin 4, J4, pad 0x0300103C, SPK_EN -> XGPIOA_15, GPIOA line 15)
+# Tools used:
+#   - i2c-tools: i2cdetect, i2cget, i2cset, i2cdump, i2ctransfer
+#   - hwclock
+#   - devmem
+
+I2C_BUS=5
+I2C_ADDR=0x51
+RTC_DEV="/dev/rtc1"
+
+# If /dev/rtc1 does not exist but /dev/rtc0 is rv3032, adapt
+if [ ! -e "$RTC_DEV" ] && [ -e "/dev/rtc0" ]; then
+    if [ -e "/sys/class/rtc/rtc0/device/name" ] && grep -qi "rv3032" /sys/class/rtc/rtc0/device/name 2>/dev/null; then
+        RTC_DEV="/dev/rtc0"
+    fi
+fi
+
+# Ensure Pinmux for Soft I2C pins (Pin 1: A17, Pin 2: A16)
+set_i2c_pinmux() {
+    # GPIO A16 (UART0_TX) -> Function 3 (XGPIOA_16 / SDA)
+    devmem 0x03001040 32 0x3 >/dev/null 2>&1 || true
+    # GPIO A17 (UART0_RX) -> Function 3 (XGPIOA_17 / SCL)
+    devmem 0x03001044 32 0x3 >/dev/null 2>&1 || true
+}
+
+# Ensure Pinmux for Power Pin (Pin 4: A15)
+set_power_pinmux() {
+    # GPIO A15 (SPK_EN) -> Function 3 (XGPIOA_15 / VDD Power)
+    devmem 0x0300103C 32 0x3 >/dev/null 2>&1 || true
+
+    # GPIOA DIR (0x03020004) bit 15 = 1 (output)
+    val=$(devmem 0x03020004 32 2>/dev/null || echo 0)
+    val=$((val | (1 << 15)))
+    devmem 0x03020004 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
+}
+
+power_on() {
+    set_i2c_pinmux
+    set_power_pinmux
+
+    # GPIOA DATA (0x03020000) bit 15 = 1 (HIGH - 3.3V)
+    val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
+    val=$((val | (1 << 15)))
+    devmem 0x03020000 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
+
+    usleep 50000 2>/dev/null || sleep 0.05 2>/dev/null || sleep 1
+}
+
+power_off() {
+    set_power_pinmux
+
+    # GPIOA DATA (0x03020000) bit 15 = 0 (LOW - 0V)
+    val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
+    val=$((val & ~(1 << 15)))
+    devmem 0x03020000 32 $(printf "0x%x" $val) >/dev/null 2>&1 || true
+}
+
+power_toggle() {
+    OFF_MS="${1:-250}"
+    if [ "$OFF_MS" -lt 200 ]; then
+        OFF_MS=200
+    fi
+    echo "Turning RV-3032 power (GPIO A15) OFF for ${OFF_MS}ms..."
+    power_off
+    usleep $((OFF_MS * 1000)) 2>/dev/null || sleep 0.25 2>/dev/null || sleep 1
+    echo "Turning RV-3032 power (GPIO A15) ON..."
+    power_on
+    usleep 150000 2>/dev/null || sleep 0.15 2>/dev/null || sleep 1
+}
+
+get_power_status() {
+    reg_data=$(devmem 0x03020000 32 2>/dev/null || echo 0)
+    reg_dir=$(devmem 0x03020004 32 2>/dev/null || echo 0)
+    bit_data=$(( (reg_data >> 15) & 1 ))
+    bit_dir=$(( (reg_dir >> 15) & 1 ))
+    if [ "$bit_dir" -eq 1 ] && [ "$bit_data" -eq 1 ]; then
+        echo "ON (output HIGH - 3.3V) [GPIOA line 15 / Pin 4]"
+    elif [ "$bit_dir" -eq 1 ] && [ "$bit_data" -eq 0 ]; then
+        echo "OFF (output LOW - 0V) [GPIOA line 15 / Pin 4]"
+    else
+        echo "INPUT (floating/unconfigured) [GPIOA line 15 / Pin 4]"
+    fi
+}
+
+bind_driver() {
+    if [ -e /sys/bus/i2c/drivers/rtc-rv3032 ] && [ ! -e /sys/bus/i2c/devices/5-0051/driver ]; then
+        echo 5-0051 > /sys/bus/i2c/drivers/rtc-rv3032/bind 2>/dev/null || true
+        if [ ! -e /sys/bus/i2c/devices/5-0051/driver ]; then
+            # Power cycle to clear brownout lockout and retry
+            val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
+            val=$((val & ~(1 << 15)))
+            devmem 0x03020000 32 $(printf "0x%x" $val) 2>/dev/null || true
+            usleep 100000 2>/dev/null || sleep 1
+            val=$((val | (1 << 15)))
+            devmem 0x03020000 32 $(printf "0x%x" $val) 2>/dev/null || true
+            usleep 100000 2>/dev/null || sleep 1
+            echo 5-0051 > /sys/bus/i2c/drivers/rtc-rv3032/bind 2>/dev/null || true
+        fi
+    fi
+}
+
+unbind_driver() {
+    if [ -e /sys/bus/i2c/devices/5-0051/driver ]; then
+        echo 5-0051 > /sys/bus/i2c/drivers/rtc-rv3032/unbind 2>/dev/null || true
+    fi
+}
+
+reset_device() {
+    echo "Resetting RV-3032 (power cycling Pin 4 / GPIO A15 and re-binding driver)..."
+    unbind_driver
+    power_off
+    usleep 150000 2>/dev/null || sleep 1
+    power_on
+    usleep 100000 2>/dev/null || sleep 1
+    bind_driver
+    if [ -e "$RTC_DEV" ]; then
+        echo "RV-3032 reset successful: ${RTC_DEV} bound."
+    else
+        echo "RV-3032 power cycled. Checking I2C bus..."
+        i2cdetect -y -r ${I2C_BUS}
+    fi
+}
+
+bcd2dec() {
+    val=$1
+    echo $(( ((val >> 4) * 10) + (val & 0x0F) ))
+}
+
+dec2bcd() {
+    val=$1
+    echo $(( ((val / 10) << 4) | (val % 10) ))
+}
+
+detect_rtc() {
+    power_on
+    bind_driver
+    echo "Scanning I2C bus ${I2C_BUS} for RV-3032 (address ${I2C_ADDR})..."
+    i2cdetect -y -r ${I2C_BUS}
+    echo ""
+    echo -n "Reading status register (0x0D): "
+    status_reg=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x0D 2>/dev/null)
+    if [ -n "$status_reg" ]; then
+        echo "${status_reg} [SUCCESS - Device responding]"
+        return 0
+    else
+        echo "[FAIL - Device not responding, attempting power reset...]"
+        reset_device
+        status_reg=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x0D 2>/dev/null)
+        if [ -n "$status_reg" ]; then
+            echo "Status register (0x0D): ${status_reg} [SUCCESS after reset]"
+            return 0
+        fi
+        return 1
+    fi
+}
+
+read_time() {
+    power_on
+    bind_driver
+    echo "=== Reading RV-3032 Time ==="
+
+    # Read from Linux RTC subsystem
+    if [ -e "$RTC_DEV" ]; then
+        echo -n "hwclock (${RTC_DEV}): "
+        if hw_out=$(hwclock -r -f "$RTC_DEV" 2>&1); then
+            echo "$hw_out"
+        else
+            echo "[hwclock read error: $hw_out]"
+            echo "  (Note: If the RTC was just powered on or uninitialized, PORF/VLF flags are set."
+            echo "   Run 'rv3032-tool write' to initialize the clock and clear the flags.)"
+        fi
+    else
+        echo "hwclock: ${RTC_DEV} device node not found"
+    fi
+
+    # Read direct BCD registers (0x01 - 0x07) if character device is available
+    if [ -e "/dev/i2c-${I2C_BUS}" ]; then
+        echo -n "Raw I2C (Bus ${I2C_BUS}, 0x51): "
+        sec=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x01 2>/dev/null || echo "-1")
+        min=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x02 2>/dev/null || echo "-1")
+        hour=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x03 2>/dev/null || echo "-1")
+        day=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x05 2>/dev/null || echo "-1")
+        month=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x06 2>/dev/null || echo "-1")
+        year=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x07 2>/dev/null || echo "-1")
+
+        if [ "$sec" != "-1" ] && [ "$min" != "-1" ] && [ "$hour" != "-1" ]; then
+            d_sec=$(bcd2dec $((sec & 0x7F)))
+            d_min=$(bcd2dec $((min & 0x7F)))
+            d_hour=$(bcd2dec $((hour & 0x3F)))
+            d_day=$(bcd2dec $((day & 0x3F)))
+            d_month=$(bcd2dec $((month & 0x1F)))
+            d_year=$(bcd2dec $((year & 0xFF)))
+
+            printf "20%02d-%02d-%02d %02d:%02d:%02d UTC\n" \
+                "$d_year" "$d_month" "$d_day" "$d_hour" "$d_min" "$d_sec"
+        else
+            echo "[I2C read failed - check connection and power]"
+        fi
+
+        # Read Temperature if available (Registers 0x0E TLSB, 0x0F TMSB)
+        tlsb=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x0E 2>/dev/null)
+        tmsb=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x0F 2>/dev/null)
+        if [ -n "$tlsb" ] && [ -n "$tmsb" ]; then
+            raw_temp=$(( ((tmsb & 0xFF) << 4) | ((tlsb >> 4) & 0x0F) ))
+            # 12-bit temp: resolution 0.0625 deg C, offset -60 deg C
+            temp_c=$(( (raw_temp * 625 / 100) - 6000 ))
+            temp_int=$(( temp_c / 100 ))
+            temp_frac=$(( (temp_c < 0 ? -temp_c : temp_c) % 100 ))
+            printf "On-die Temperature: %d.%02d °C (raw: %s %s)\n" "$temp_int" "$temp_frac" "$tmsb" "$tlsb"
+        fi
+    fi
+}
+
+ensure_battery_switchover() {
+    # Ensure PMU (0xC0) has BSM set to Direct Switching Mode (DSM = 01)
+    pmu=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0xC0 2>/dev/null || echo 0)
+    if [ "$pmu" != "0" ] && [ $((pmu & 0x30)) -eq 0 ]; then
+        echo "Configuring RV-3032 Backup Switchover Mode (BSM) to Direct Switching Mode in EEPROM..."
+        ctrl1=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x10 2>/dev/null || echo 0)
+        i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x10 $((ctrl1 | 0x08)) 2>/dev/null || true
+        i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0xC0 0x50 2>/dev/null || true
+        i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x3F 0x11 2>/dev/null || true
+        usleep 50000 2>/dev/null || sleep 1
+        i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x10 $((ctrl1 & ~0x08)) 2>/dev/null || true
+    fi
+}
+
+write_time() {
+    target_time="$1"
+    power_on
+    bind_driver
+    ensure_battery_switchover
+
+    echo "=== RV-3032 Write & Verification Procedure ==="
+    echo "[1/4] Hardware power (Pin 4 / GPIO A15): $(get_power_status)"
+
+    if [ -n "$target_time" ]; then
+        echo "[2/4] Setting system clock to target: $target_time"
+        date -s "$target_time" -u >/dev/null 2>&1 || date -s "$target_time" >/dev/null 2>&1
+    else
+        echo "[2/4] Using current system time: $(date -u)"
+    fi
+
+    # Ensure STOP bit is clear in Control 2 (0x11)
+    ctrl2=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0x11 2>/dev/null)
+    if [ -n "$ctrl2" ]; then
+        new_ctrl2=$((ctrl2 & ~0x01)) # clear STOP bit
+        i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x11 "$new_ctrl2" 2>/dev/null || true
+    fi
+
+    echo "[3/4] Programming RV-3032..."
+    if [ -e "$RTC_DEV" ]; then
+        hwclock -w -f "$RTC_DEV" 2>/dev/null || true
+    fi
+
+    # Also program directly via BCD registers
+    Y=$(date -u +%y)
+    m=$(date -u +%m)
+    d=$(date -u +%d)
+    w=$(date -u +%w)
+    H=$(date -u +%H)
+    M=$(date -u +%M)
+    S=$(date -u +%S)
+
+    b_S=$(dec2bcd $S)
+    b_M=$(dec2bcd $M)
+    b_H=$(dec2bcd $H)
+    b_d=$(dec2bcd $d)
+    b_m=$(dec2bcd $m)
+    b_Y=$(dec2bcd $Y)
+
+    i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x01 "$b_S" 2>/dev/null || true
+    i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x02 "$b_M" 2>/dev/null || true
+    i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x03 "$b_H" 2>/dev/null || true
+    i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x04 "$w"   2>/dev/null || true
+    i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x05 "$b_d" 2>/dev/null || true
+    i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x06 "$b_m" 2>/dev/null || true
+    i2cset -f -y ${I2C_BUS} ${I2C_ADDR} 0x07 "$b_Y" 2>/dev/null || true
+
+    echo "[4/4] Readback verification:"
+    read_time
+    echo "=== Write & Verification Complete ==="
+}
+
+dump_regs() {
+    power_on
+    echo "=== RV-3032 Register Dump (0x00 - 0x20) ==="
+    i2cdump -f -y -r 0x00-0x20 ${I2C_BUS} ${I2C_ADDR} b
+}
+
+sync_clock() {
+    power_on
+    bind_driver
+    if [ -e "$RTC_DEV" ]; then
+        echo "Syncing system clock from ${RTC_DEV}..."
+        hwclock -s -f "$RTC_DEV"
+        echo "System time is now: $(date -u)"
+    else
+        echo "Error: ${RTC_DEV} device node not found"
+        exit 1
+    fi
+}
+
+show_status() {
+    bind_driver
+    echo "=== RV-3032-C7 Hardware & Pin Status ==="
+    echo "Header Pins:"
+    echo "  Pin 1 (J1): GPIO A17 (UART0_RX) -> Soft I2C SCL (reg 0x03001044: $(devmem 0x03001044 32 2>/dev/null || echo N/A))"
+    echo "  Pin 2 (J2): GPIO A16 (UART0_TX) -> Soft I2C SDA (reg 0x03001040: $(devmem 0x03001040 32 2>/dev/null || echo N/A))"
+    echo "  Pin 3 (J3): System Ground (dedicated hardware GND)"
+    echo "  Pin 4 (J4): GPIO A15 (SPK_EN)   -> RV-3032 VDD Power (reg 0x0300103C: $(devmem 0x0300103C 32 2>/dev/null || echo N/A))"
+    echo "Power State: $(get_power_status)"
+    echo "I2C Bus:     ${I2C_BUS} (/dev/i2c-${I2C_BUS})"
+    echo "RTC Device:  ${RTC_DEV}"
+    if [ -e "$RTC_DEV" ]; then
+        echo "Driver:      Bound ($(cat /sys/class/rtc/$(basename $RTC_DEV)/device/name 2>/dev/null || echo 'rtc-rv3032'))"
+    else
+        echo "Driver:      Not bound or device not yet detected"
+    fi
+
+    # Battery backup status
+    pmu=$(i2cget -f -y ${I2C_BUS} ${I2C_ADDR} 0xC0 2>/dev/null || echo 0)
+    bsm=$(( (pmu >> 4) & 3 ))
+    case "$bsm" in
+        1) bsm_str="Enabled (Direct Switching Mode / DSM)" ;;
+        2) bsm_str="Enabled (Level Switching Mode / LSM)" ;;
+        *) bsm_str="Disabled (reg 0xC0: ${pmu})" ;;
+    esac
+    echo "Battery Backup: ${bsm_str} [VBACKUP]"
+    echo "Pull-up State:  External pull-up resistors present (R39/R40 onboard + breakout pull-ups)"
+}
+
+cmd_date() {
+    power_on
+    bind_driver
+    if [ -e "$RTC_DEV" ]; then
+        hwclock -r -f "$RTC_DEV" 2>/dev/null
+    fi
+}
+
+cmd_pipe() {
+    power_on
+    bind_driver
+    ensure_battery_switchover
+    # Check if stdin has piped data ready
+    stdin_ready=$(python3 -c "import sys, select; print(bool(select.select([sys.stdin], [], [], 0.0)[0]))" 2>/dev/null || echo False)
+    if [ "$stdin_ready" = "True" ]; then
+        /usr/local/bin/rtc-pipe - rtc1 "$@"
+        return $?
+    fi
+
+    # Parse direction arguments (default: RV-3032 / rtc1 -> PCF2129 / rtc0)
+    src="rtc1"
+    dst="rtc0"
+    args=""
+    for arg in "$@"; do
+        case "$arg" in
+            from-pcf2129|from-rtc0|pcf2129-to-rv3032)
+                src="rtc0"
+                dst="rtc1"
+                ;;
+            to-pcf2129|to-rtc0|rv3032-to-pcf2129)
+                src="rtc1"
+                dst="rtc0"
+                ;;
+            *)
+                args="$args $arg"
+                ;;
+        esac
+    done
+    /usr/local/bin/rtc-pipe $src $dst $args
+}
+
+case "$1" in
+    detect)
+        detect_rtc
+        ;;
+    read)
+        read_time
+        ;;
+    date)
+        cmd_date
+        ;;
+    write)
+        write_time "$2"
+        ;;
+    reset)
+        reset_device
+        ;;
+    pipe)
+        shift
+        cmd_pipe "$@"
+        ;;
+    sync-from-pcf2129)
+        cmd_pipe from-pcf2129
+        ;;
+    sync-to-pcf2129)
+        cmd_pipe to-pcf2129
+        ;;
+    power)
+        case "$2" in
+            on)
+                power_on
+                echo "RV-3032 Power (GPIO A15): $(get_power_status)"
+                ;;
+            off)
+                power_off
+                echo "RV-3032 Power (GPIO A15): $(get_power_status)"
+                ;;
+            toggle)
+                power_toggle "$3"
+                echo "RV-3032 Power (GPIO A15): $(get_power_status)"
+                ;;
+            status|"")
+                echo "RV-3032 Power (GPIO A15): $(get_power_status)"
+                ;;
+            *)
+                echo "Usage: $0 power {on|off|toggle [ms]|status}"
+                exit 1
+                ;;
+        esac
+        ;;
+    dump)
+        dump_regs
+        ;;
+    sync)
+        sync_clock
+        ;;
+    status)
+        show_status
+        ;;
+    *)
+        echo "Usage: $0 {detect|read|write [time]|pipe [src] [dst]|sync-from-pcf2129|sync-to-pcf2129|power [on|off|toggle|status]|status|dump|reset}"
+        echo ""
+        echo "Commands:"
+        echo "  pipe [src] [dst] - Pipe date/time between RTCs (e.g. 'pipe rtc0 rtc1') and print changes"
+        echo "  sync-from-pcf2129- Pipe time from PCF2129 (/dev/rtc0) to RV-3032 (/dev/rtc1)"
+        echo "  sync-to-pcf2129  - Pipe time from RV-3032 (/dev/rtc1) to PCF2129 (/dev/rtc0)"
+        echo "  write [time]    - Power on (A15) and set RV-3032 clock (YYYY-MM-DD HH:MM:SS)"
+        echo "  read            - Power on (A15) and read RV-3032 time & on-die temperature"
+        echo "  detect          - Power on (A15) and scan Soft I2C bus 5"
+        echo "  power on|off    - Turn RV-3032 VDD power (GPIO A15) ON or OFF"
+        echo "  power toggle    - Toggle RTC power OFF (default 250ms) then back ON"
+        echo "  status          - Display pinmux, battery backup (BSM), and driver status"
+        echo "  dump            - Dump RV-3032 registers (0x00 - 0x20)"
+        echo "  reset           - Power cycle Pin 4 and re-bind driver"
+        exit 1
+        ;;
+esac

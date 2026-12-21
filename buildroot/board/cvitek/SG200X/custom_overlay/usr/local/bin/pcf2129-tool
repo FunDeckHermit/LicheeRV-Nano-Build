@@ -126,9 +126,12 @@ init_hardware() {
 init_hardware
 
 usage() {
-    echo "Usage: $0 {detect|read|write [YYYY-MM-DD HH:MM:SS]|power [on|off|toggle [ms]|status]|status|dump|bind|unbind|sync}"
+    echo "Usage: $0 {detect|read|write [YYYY-MM-DD HH:MM:SS]|pipe [src] [dst]|sync-to-rv3032|sync-from-rv3032|power [on|off|toggle|status]|status|dump|bind|unbind|sync}"
     echo ""
     echo "Commands:"
+    echo "  pipe [src] [dst] - Pipe date/time between RTCs (e.g. 'pipe rtc0 rtc1') and print changes"
+    echo "  sync-to-rv3032  - Pipe time from PCF2129 (/dev/rtc0) to RV-3032 (/dev/rtc1)"
+    echo "  sync-from-rv3032- Pipe time from RV-3032 (/dev/rtc1) to PCF2129 (/dev/rtc0)"
     echo "  write [time]    - Power on (P20), set PCF2129 clock (hwclock+i2ctransfer), toggle power OFF (min 200ms) & ON, and verify retention"
     echo "  read            - Power on (P20) and read current PCF2129 time (hwclock + i2ctransfer)"
     echo "  detect          - Power on (P20) and scan I2C3 communication (i2cdetect + i2cget)"
@@ -570,6 +573,49 @@ cmd_write() {
     fi
 }
 
+cmd_date() {
+    ensure_pcf2129_ready >/dev/null 2>&1 || true
+    time_str=""
+    if [ -n "$RTC_DEV" ] && [ -e "$RTC_DEV" ]; then
+        time_str=$(hwclock -r -u -f "$RTC_DEV" 2>/dev/null || true)
+    fi
+    if [ -z "$time_str" ]; then
+        time_str=$(read_i2c_time 2>/dev/null || true)
+    fi
+    echo "$time_str"
+}
+
+cmd_pipe() {
+    ensure_pcf2129_ready >/dev/null 2>&1 || true
+    # Check if stdin has piped data ready
+    stdin_ready=$(python3 -c "import sys, select; print(bool(select.select([sys.stdin], [], [], 0.0)[0]))" 2>/dev/null || echo False)
+    if [ "$stdin_ready" = "True" ]; then
+        /usr/local/bin/rtc-pipe - rtc0 "$@"
+        return $?
+    fi
+
+    # Parse direction arguments (default: PCF2129 / rtc0 -> RV-3032 / rtc1)
+    src="rtc0"
+    dst="rtc1"
+    args=""
+    for arg in "$@"; do
+        case "$arg" in
+            from-rv3032|from-rtc1|rv3032-to-pcf2129)
+                src="rtc1"
+                dst="rtc0"
+                ;;
+            to-rv3032|to-rtc1|pcf2129-to-rv3032)
+                src="rtc0"
+                dst="rtc1"
+                ;;
+            *)
+                args="$args $arg"
+                ;;
+        esac
+    done
+    /usr/local/bin/rtc-pipe $src $dst $args
+}
+
 case "$1" in
     detect)
         cmd_detect
@@ -577,9 +623,22 @@ case "$1" in
     read)
         cmd_read
         ;;
+    date)
+        cmd_date
+        ;;
     write)
         shift
         cmd_write "$*"
+        ;;
+    pipe)
+        shift
+        cmd_pipe "$@"
+        ;;
+    sync-to-rv3032)
+        cmd_pipe to-rv3032
+        ;;
+    sync-from-rv3032)
+        cmd_pipe from-rv3032
         ;;
     sync)
         cmd_sync

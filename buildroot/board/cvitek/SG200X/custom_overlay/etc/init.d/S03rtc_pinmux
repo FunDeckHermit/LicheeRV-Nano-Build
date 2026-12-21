@@ -2,19 +2,21 @@
 # Configure GPIO P22 (SD1_CMD) and GPIO P23 (SD1_CLK) as I2C3 SCL / SDA for PCF2129 RTC
 # Configure GPIO P19 as GND (always output LOW)
 # Configure GPIO P20 as RTC VDD Power (output HIGH by default)
+# Configure GPIO A17 (Pin 1) & GPIO A16 (Pin 2) as Soft I2C (i2c-5) for RV-3032 RTC
+# Configure GPIO A15 (Pin 4) as RV-3032 VDD Power (output HIGH by default)
 
 case "$1" in
     start|"")
-        echo "Configuring RTC pins (I2C3: P22/P23, GND: P19, VDD: P20)..."
+        echo "Configuring RTC pins (PCF2129 on I2C3, RV-3032 on Soft I2C A17/A16, Power A15)..."
         # Reset SDIO1 PHY LED registers
         devmem 0x050270b0 32 0x0 2>/dev/null || true
         devmem 0x050270b4 32 0x0 2>/dev/null || true
 
-        # I2C3: P22 (SCL), P23 (SDA)
+        # PCF2129 I2C3: P22 (SCL), P23 (SDA)
         devmem 0x030010E0 32 0x2 2>/dev/null || true
         devmem 0x030010E4 32 0x2 2>/dev/null || true
 
-        # GPIO P19: GND (always output LOW)
+        # PCF2129 GPIO P19: GND (always output LOW)
         devmem 0x030010D4 32 0x3 2>/dev/null || true
         val=$(devmem 0x05021004 32 2>/dev/null || echo 0)
         val=$((val | (1 << 19)))
@@ -23,7 +25,7 @@ case "$1" in
         val=$((val & ~(1 << 19)))
         devmem 0x05021000 32 $(printf "0x%x" $val) 2>/dev/null || true
 
-        # GPIO P20: Power VDD (output HIGH)
+        # PCF2129 GPIO P20: Power VDD (output HIGH)
         devmem 0x030010D8 32 0x3 2>/dev/null || true
         val=$(devmem 0x05021004 32 2>/dev/null || echo 0)
         val=$((val | (1 << 20)))
@@ -32,9 +34,54 @@ case "$1" in
         val=$((val | (1 << 20)))
         devmem 0x05021000 32 $(printf "0x%x" $val) 2>/dev/null || true
 
-        # Bind kernel driver if not already bound
+        # RV-3032 Soft I2C (i2c-5): Pin 1 SCL (GPIOA_17), Pin 2 SDA (GPIOA_16)
+        devmem 0x03001040 32 0x3 2>/dev/null || true
+        devmem 0x03001044 32 0x3 2>/dev/null || true
+
+        # RV-3032 Power VDD: Pin 4 (GPIOA_15 - output HIGH)
+        devmem 0x0300103C 32 0x3 2>/dev/null || true
+        val=$(devmem 0x03020004 32 2>/dev/null || echo 0)
+        val=$((val | (1 << 15)))
+        devmem 0x03020004 32 $(printf "0x%x" $val) 2>/dev/null || true
+        val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
+        val=$((val | (1 << 15)))
+        devmem 0x03020000 32 $(printf "0x%x" $val) 2>/dev/null || true
+
+        # Allow power to stabilize before driver binding (50ms)
+        usleep 50000 2>/dev/null || sleep 1
+
+        # Bind PCF2129 kernel driver if not already bound
         if [ -e /sys/bus/i2c/drivers/rtc-pcf2127-i2c ] && [ ! -e /sys/bus/i2c/devices/3-0051/driver ]; then
             echo 3-0051 > /sys/bus/i2c/drivers/rtc-pcf2127-i2c/bind 2>/dev/null || true
+        fi
+
+        # Bind RV-3032 kernel driver if not already bound
+        if [ -e /sys/bus/i2c/drivers/rtc-rv3032 ] && [ ! -e /sys/bus/i2c/devices/5-0051/driver ]; then
+            echo 5-0051 > /sys/bus/i2c/drivers/rtc-rv3032/bind 2>/dev/null || true
+            # If initial bind failed (e.g. brownout on power-up), power-cycle Pin 4 and retry
+            if [ ! -e /sys/bus/i2c/devices/5-0051/driver ]; then
+                val=$(devmem 0x03020000 32 2>/dev/null || echo 0)
+                val=$((val & ~(1 << 15)))
+                devmem 0x03020000 32 $(printf "0x%x" $val) 2>/dev/null || true
+                usleep 100000 2>/dev/null || sleep 1
+                val=$((val | (1 << 15)))
+                devmem 0x03020000 32 $(printf "0x%x" $val) 2>/dev/null || true
+                usleep 100000 2>/dev/null || sleep 1
+                echo 5-0051 > /sys/bus/i2c/drivers/rtc-rv3032/bind 2>/dev/null || true
+            fi
+        fi
+
+        # Ensure RV-3032 Backup Switchover Mode (BSM) is enabled in EEPROM (Direct Switching Mode)
+        if [ -e /dev/i2c-5 ]; then
+            pmu=$(i2cget -f -y 5 0x51 0xC0 2>/dev/null || echo 0)
+            if [ "$pmu" != "0" ] && [ $((pmu & 0x30)) -eq 0 ]; then
+                ctrl1=$(i2cget -f -y 5 0x51 0x10 2>/dev/null || echo 0)
+                i2cset -f -y 5 0x51 0x10 $((ctrl1 | 0x08)) 2>/dev/null || true
+                i2cset -f -y 5 0x51 0xC0 0x50 2>/dev/null || true
+                i2cset -f -y 5 0x51 0x3F 0x11 2>/dev/null || true
+                usleep 50000 2>/dev/null || sleep 1
+                i2cset -f -y 5 0x51 0x10 $((ctrl1 & ~0x08)) 2>/dev/null || true
+            fi
         fi
         ;;
     stop)

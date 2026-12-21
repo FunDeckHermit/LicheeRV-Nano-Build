@@ -165,9 +165,18 @@ int cvi_board_init(void)
         mmio_write_32(0x05027078, 0x11);// Unlock PWR_GPIO[3]
         mmio_write_32(0x0502707c, 0x11);// Unlock PWR_GPIO[4]
 
-	// bitbang i2c
-        mmio_write_32(0x0300103C, 0x03); // GPIOA 15 GPIO_MODE
-	mmio_write_32(0x03001058, 0x03); // GPIOA 27 GPIO_MODE
+	// RV-3032 RTC: Soft I2C (Pin 1 SCL: GPIOA 17, Pin 2 SDA: GPIOA 16)
+	mmio_write_32(0x03001040, 0x3); // UART0_TX pad -> XGPIOA_16 (SDA)
+	mmio_write_32(0x03001044, 0x3); // UART0_RX pad -> XGPIOA_17 (SCL)
+
+	// RV-3032 RTC Power: Pin 4 (GPIOA 15 - output HIGH / 3.3V VDD)
+	mmio_write_32(0x0300103C, 0x3); // SPK_EN pad -> XGPIOA_15
+	val = mmio_read_32(0x03020004); // GPIOA DIR
+	val |= (1 << 15); // output
+	mmio_write_32(0x03020004, val);
+	val = mmio_read_32(0x03020000); // GPIOA DATA
+	val |= (1 << 15); // output HIGH (VDD for RV-3032)
+	mmio_write_32(0x03020000, val);
 
 	// bitbang spi
 	mmio_write_32(0x03001060, 0x03); // GPIOA 24 GPIO_MODE
